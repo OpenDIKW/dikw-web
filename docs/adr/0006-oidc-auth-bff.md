@@ -132,7 +132,16 @@ when no new ID token arrives; access tokens are never persisted.
 Request and response bodies stream (NDJSON retrieve, task-event long-poll,
 multipart import), and a browser disconnect aborts the upstream request. Core's
 `Cache-Control` is rewritten to `private` (its assets are `public, immutable`), so
-a shared cache can't replay one user's response to another. A core `401` means
+a shared cache can't replay one user's response to another. Every proxied response
+also sets `X-Content-Type-Options: nosniff` and `Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox`, and
+forces `Content-Disposition: attachment` for active document types (including SVG,
+HTML, XML, and PDF) and any non-passive-raster `/v1/assets/*` response so navigating
+an asset link downloads instead of executing script on the workbench origin while
+`<img>` embeds still render normally (including styled SVGs). When upgrading an
+existing OIDC deployment, browsers that previously cached `/v1/assets/*` responses
+under `private, max-age=31536000, immutable` keep the old headers until their cache
+is cleared. A core `401` means
 the server token is wrong, not that the user's sign-in expired, so it becomes a
 `502 core_auth_failed`; passing it on would bounce the SPA through login forever. The
 agent sidecar gets the same server-held connection and ignores any
