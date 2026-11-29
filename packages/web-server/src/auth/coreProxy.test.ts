@@ -231,4 +231,117 @@ describe("createCoreProxy", () => {
       ]),
     ).resolves.toBeUndefined();
   });
+
+  it("hardens proxied SVG assets against same-origin execution while preserving image bytes", async () => {
+    const inertSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#2a6"/></svg>';
+    const { webUrl } = await setup((_req, _seen, res) => {
+      res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+      res.setHeader("Content-Disposition", 'inline; filename="diagram.svg"');
+      res.setHeader("Content-Security-Policy", "default-src *");
+      res.setHeader("X-Content-Type-Options", "invalid");
+      res.end(inertSvg);
+    });
+
+    const response = await fetch(`${webUrl}/v1/assets/abcdef0123456789`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("content-disposition")).toBe("attachment");
+    expect(response.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    );
+    expect(await response.text()).toBe(inertSvg);
+
+    const head = await fetch(`${webUrl}/v1/assets/abcdef0123456789`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(head.headers.get("content-disposition")).toBe("attachment");
+    expect(head.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    );
+  });
+
+  it.each([
+    ["image/svg+xml", "/v1/assets/a"],
+    ["IMAGE/SVG+XML; charset=utf-8", "/v1/assets/a"],
+    ["text/html", "/v1/assets/a"],
+    ["text/html; charset=utf-8", "/v1/health"],
+    ["application/xhtml+xml", "/v1/assets/a"],
+    ["application/xml", "/v1/assets/a"],
+    ["text/xml", "/v1/base/pages/doc.md"],
+    ["application/pdf", "/v1/assets/a"],
+    ["multipart/x-mixed-replace; boundary=frame", "/v1/assets/a"],
+    ["application/octet-stream", "/v1/assets/a"],
+    ["text/plain; charset=utf-8", "/v1/assets/a"],
+    ["image/png, text/html", "/v1/assets/a"],
+  ])("forces attachment, nosniff, and sandbox CSP for %s on %s", async (contentType, path) => {
+    const { webUrl } = await setup((_req, _seen, res) => {
+      res.setHeader("Content-Type", contentType);
+      res.end("inert-payload");
+    });
+    const response = await fetch(`${webUrl}${path}`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("content-disposition")).toBe("attachment");
+    expect(response.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    );
+    await response.arrayBuffer();
+  });
+
+  it("forces attachment on /v1/assets/* when Content-Type is missing or path uses obfuscation", async () => {
+    const { webUrl } = await setup((_req, _seen, res) => {
+      res.end("raw-bytes");
+    });
+    for (const path of [
+      "/v1/assets/no-mime",
+      "/v1//assets/no-mime",
+      "/v1/%61ssets/no-mime",
+      "/v1/base/%2e%2e/assets/no-mime",
+    ]) {
+      const response = await fetch(`${webUrl}${path}`);
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("content-disposition")).toBe("attachment");
+      expect(response.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+      );
+      await response.arrayBuffer();
+    }
+  });
+
+  it.each(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"])(
+    "keeps safe raster image %s inline on /v1/assets/* while still sending nosniff and sandbox CSP",
+    async (mime) => {
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      const { webUrl } = await setup((_req, _seen, res) => {
+        res.setHeader("Content-Type", mime);
+        res.end(bytes);
+      });
+      const response = await fetch(`${webUrl}/v1/assets/raster-id`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(mime);
+      expect(response.headers.get("content-disposition")).toBeNull();
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("content-security-policy")).toBe(
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+      );
+      expect(Buffer.from(await response.arrayBuffer()).equals(bytes)).toBe(true);
+    },
+  );
+
+  it("does not add Content-Disposition to normal JSON API responses while keeping nosniff and sandbox CSP", async () => {
+    const { webUrl } = await setup((_req, _seen, res) => {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const response = await fetch(`${webUrl}/v1/health`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-disposition")).toBeNull();
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    );
+    expect(await response.json()).toEqual({ ok: true });
+  });
 });

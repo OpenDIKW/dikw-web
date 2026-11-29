@@ -6,6 +6,7 @@
 // event long-polls and multipart imports are never buffered.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { posix } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -25,6 +26,26 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "trailer",
   "te",
   "set-cookie",
+]);
+const PROXIED_RESPONSE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
+const SAFE_INLINE_ASSET_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const ACTIVE_DOCUMENT_TYPES = new Set([
+  "text/html",
+  "application/xml",
+  "text/xml",
+  "text/xsl",
+  "multipart/x-mixed-replace",
+  "application/pdf",
+  "text/cache-manifest",
+  "message/rfc822",
+  "application/x-shockwave-flash",
 ]);
 
 export interface CoreProxyOptions {
@@ -99,6 +120,15 @@ export function createCoreProxy({ coreUrl, token }: CoreProxyOptions) {
     // shared cache in front of dikw-web must never replay it to someone else —
     // including core's long-lived `public, immutable` assets.
     res.setHeader("Cache-Control", privateCacheControl(upstream.headers.get("cache-control")));
+    // Proxied core responses share the SPA origin and the browser's session
+    // cookie, so they must never execute script or render as active documents
+    // on navigation (e.g. an imported SVG at /v1/assets/<id>). <img> subresource
+    // embeds ignore Content-Disposition and still render normally.
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", PROXIED_RESPONSE_CSP);
+    if (shouldForceAttachment(url.pathname, upstream.headers.get("content-type"))) {
+      res.setHeader("Content-Disposition", "attachment");
+    }
     if (!upstream.body || method === "HEAD") {
       res.end();
       return;
@@ -131,8 +161,38 @@ function privateCacheControl(upstream: string | null): string {
   return ["private", ...directives].join(", ");
 }
 
+function mediaTypes(contentType: string | null): string[] {
+  return (contentType ?? "")
+    .split(",")
+    .map((part) => part.split(";", 1)[0].trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function isActiveDocumentType(type: string): boolean {
+  return ACTIVE_DOCUMENT_TYPES.has(type) || type.endsWith("+xml");
+}
+
+function isAssetPath(pathname: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return true;
+  }
+  const parts = posix.normalize(decoded.replace(/\\/g, "/")).split("/").filter(Boolean);
+  return parts[0]?.toLowerCase() === "v1" && parts[1]?.toLowerCase() === "assets";
+}
+
+function shouldForceAttachment(pathname: string, contentType: string | null): boolean {
+  const types = mediaTypes(contentType);
+  if (types.some(isActiveDocumentType)) return true;
+  if (!isAssetPath(pathname)) return false;
+  return !(types.length === 1 && SAFE_INLINE_ASSET_TYPES.has(types[0]));
+}
+
 function sendError(res: ServerResponse, code: string, message: string): void {
   res.statusCode = 502;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("X-Content-Type-Options", "nosniff");
   res.end(JSON.stringify({ error: { code, message } }));
 }
