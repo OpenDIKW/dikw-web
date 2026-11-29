@@ -26,6 +26,12 @@ import { expect, test } from "./harness";
 const SERVER_CORE_TOKEN = "e2e-server-only-core-secret-token";
 const CLIENT_SECRET = "e2e-oidc-client-secret";
 const SESSION_SECRET = "s".repeat(48);
+const INERT_SVG_ASSET =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><style>rect{fill:#2a6}</style><rect width="24" height="24"/></svg>';
+const SAMPLE_PNG_ASSET = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 interface OidcE2eHarness {
   baseUrl: string;
@@ -114,6 +120,20 @@ async function startOidcHarness(): Promise<OidcE2eHarness> {
     if (url.pathname === "/v1/base/pages") return send(200, wikiPagesFixture);
     if (url.pathname === "/v1/tasks") {
       return send(200, { tasks: taskRowsFixture, next_cursor: null, has_more: false });
+    }
+    if (url.pathname === "/v1/assets/inert-svg") {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "image/svg+xml");
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.end(INERT_SVG_ASSET);
+      return;
+    }
+    if (url.pathname === "/v1/assets/sample-png") {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.end(SAMPLE_PNG_ASSET);
+      return;
     }
     return send(200, {});
   });
@@ -258,6 +278,69 @@ test.describe("OIDC BFF auth mode", () => {
       return res.status;
     }, harness.baseUrl);
     expect(meStatus).toBe(200);
+
+    // Proxied SVG assets carry anti-XSS hardening headers while still rendering via <img>,
+    // and safe raster assets remain inline with nosniff + sandbox CSP.
+    const assetChecks = await page.evaluate(async () => {
+      const svgRes = await fetch("/v1/assets/inert-svg");
+      const pngRes = await fetch("/v1/assets/sample-png");
+      const imgLoaded = await new Promise<{ complete: boolean; width: number; height: number }>(
+        (resolve, reject) => {
+          const img = new Image();
+          img.onload = () =>
+            resolve({ complete: img.complete, width: img.naturalWidth, height: img.naturalHeight });
+          img.onerror = () => reject(new Error("SVG <img> failed to load"));
+          img.src = "/v1/assets/inert-svg";
+        },
+      );
+      return {
+        svg: {
+          status: svgRes.status,
+          type: svgRes.headers.get("content-type"),
+          nosniff: svgRes.headers.get("x-content-type-options"),
+          disposition: svgRes.headers.get("content-disposition"),
+          csp: svgRes.headers.get("content-security-policy"),
+        },
+        png: {
+          status: pngRes.status,
+          type: pngRes.headers.get("content-type"),
+          nosniff: pngRes.headers.get("x-content-type-options"),
+          disposition: pngRes.headers.get("content-disposition"),
+          csp: pngRes.headers.get("content-security-policy"),
+        },
+        imgLoaded,
+      };
+    });
+    expect(assetChecks.svg).toEqual({
+      status: 200,
+      type: "image/svg+xml",
+      nosniff: "nosniff",
+      disposition: "attachment",
+      csp: "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    });
+    expect(assetChecks.png).toEqual({
+      status: 200,
+      type: "image/png",
+      nosniff: "nosniff",
+      disposition: null,
+      csp: "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox",
+    });
+    expect(assetChecks.imgLoaded).toEqual({ complete: true, width: 24, height: 24 });
+
+    // Navigating a same-origin link to the inert SVG triggers a download instead of
+    // opening the SVG as a document on the workbench origin.
+    const downloadPromise = page.waitForEvent("download");
+    await page.evaluate(() => {
+      const a = document.createElement("a");
+      a.href = "/v1/assets/inert-svg";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+    const download = await downloadPromise;
+    expect(download.url()).toBe(`${harness.baseUrl}/v1/assets/inert-svg`);
+    await download.cancel();
+    await expect(page).toHaveURL(`${harness.baseUrl}/#overview`);
 
     // Cross-origin CSRF check against the real BFF HTTP server with the active cookie.
     const cookies = await page.context().cookies(harness.baseUrl);
