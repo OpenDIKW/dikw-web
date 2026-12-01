@@ -29,44 +29,25 @@
       "docs/adr/0006-oidc-auth-bff.md",
       "docs/deployment.md"
     ],
-    "branding-telemetry": [
-      "src/config/{branding,telemetry}.ts",
-      "src/telemetry/**",
-      "public/config.example.json",
-      "src/main.tsx",
-      "src/Root.tsx"
-    ],
     "build-and-gates": [
       "package.json",
+      "packages/*/package.json",
       "vite.config.ts",
+      "playwright.config.ts",
       "eslint.config.js",
       ".npmrc",
       "scripts/{check-bundle,check-gate-integrity,loop-log,install-scripts}*",
+      "scripts/*{shared,package,registry}*.mjs",
       "scripts/harness-doctor",
+      "scripts/live-core/**",
       "harness/agents/fixer.{md,json}",
       ".{claude,agents}/agents/fixer.md",
       ".codex/agents/fixer.toml",
-      "tests/e2e/harness.ts",
-      "docs/review-rubric.md",
+      "tests/**",
+      "src/test/**",
+      "docs/{review-rubric,shared-packages,tdd,ui-checklist}.md",
       ".github/CODEOWNERS",
       ".github/workflows/**"
-    ],
-    "core-connection": [
-      "vite.config.ts",
-      "packages/web-server/src/agent/{http,vitePlugin}.ts",
-      "packages/web-client/src/connection/**",
-      "src/config/connection.ts",
-      "src/pages/SettingsPage.tsx"
-    ],
-    "import-pipeline": [
-      "src/pages/ImportPage.tsx",
-      "src/pages/import/**",
-      "src/state/import-pipeline.ts",
-      "packages/web-client/src/core/{import-safety,client}.ts",
-      "packages/web-client/src/import/**",
-      "packages/web-client/src/convert/**",
-      "packages/web-server/src/web/http.ts",
-      "docs/adr/0004-source-import-normalization.md"
     ],
     "markdown-reader": [
       "packages/web-ui/src/reader/**",
@@ -74,44 +55,32 @@
       "src/pages/{WikiPage,WisdomPage}.tsx",
       "docs/adr/0002-source-inline-references.md"
     ],
-    "mb-migration": [
-      "src/migrations/**",
-      "src/config/mbWebUrl.ts",
-      "src/Root.tsx",
-      "docs/mb-data-migration.md"
-    ],
     "routes": [
-      "src/App.tsx",
-      "src/main.tsx",
-      "src/Root.tsx",
+      "vite.config.ts",
+      "src/{App,main,Root}.tsx",
       "src/pages/*.tsx",
       "src/components/GraphCanvas.tsx",
       "src/utils/graph.ts",
-      "docs/graph-view.md",
-      "docs/core-contract.md"
-    ],
-    "shared-packages": [
-      "packages/*/package.json",
-      "packages/*/src/**",
-      "package.json",
-      "scripts/*{shared,package,registry}*.mjs",
-      ".github/workflows/publish-packages.yml",
-      "docs/shared-packages.md"
-    ],
-    "testing": [
-      "tests/**",
-      "scripts/live-core/**",
-      "src/test/**",
-      "playwright.config.ts",
-      "docs/tdd.md",
-      "docs/ui-checklist.md"
+      "src/config/{branding,telemetry,connection,mbWebUrl}.ts",
+      "src/telemetry/**",
+      "src/migrations/**",
+      "public/config.example.json",
+      "packages/web-server/src/agent/{http,vitePlugin}.ts",
+      "packages/web-client/src/connection/**",
+      "docs/{graph-view,core-contract,mb-data-migration}.md"
     ],
     "web-jobs": [
+      "src/pages/ImportPage.tsx",
+      "src/pages/import/**",
+      "src/state/import-pipeline.ts",
       "packages/web-server/src/web/**",
-      "packages/web-client/src/translate/**",
+      "packages/web-client/src/core/{import-safety,client}.ts",
+      "packages/web-client/src/import/**",
       "packages/web-client/src/convert/**",
+      "packages/web-client/src/translate/**",
       "packages/web-ui/src/hooks/use{BilingualReader,PreviewTranslation}.ts",
-      "docs/adr/0003-bilingual-reading.md"
+      "docs/adr/0003-bilingual-reading.md",
+      "docs/adr/0004-source-import-normalization.md"
     ]
   },
   "agents": ["reviewer", "fixer"],
