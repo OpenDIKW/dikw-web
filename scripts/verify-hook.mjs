@@ -136,6 +136,8 @@ const RUNTIME_UI_PATTERNS = ["src/**", "packages/web-ui/**", "public/**"];
 const RUNTIME_CORE_PATTERNS = [
   "packages/web-client/src/core/**",
   "packages/web-client/src/types/index.ts",
+  "packages/web-server/src/agent/tools.ts",
+  "packages/web-server/src/agent/adkTools.ts",
   "docs/core-contract.md",
   "scripts/smoke-core.mjs",
   "scripts/live-core/**",
@@ -355,6 +357,34 @@ export function isInternalPath(rel) {
   return norm === ".claude/verify-gate-observe.jsonl";
 }
 
+/**
+ * Walk every path component of `relPath` under `repoRoot` and throw if any
+ * existing component (e.g., `.verify`, `.verify/sessions`, or the target file)
+ * is a symbolic link or Windows junction.
+ */
+export function assertSafeVerifyPath(repoRoot, relPath) {
+  const parts = normalizeRel(relPath)
+    .split("/")
+    .filter((p) => p && p !== ".");
+  if (parts.length === 0 || parts.includes("..")) {
+    throw new Error(`invalid verify path: ${relPath}`);
+  }
+  let cur = repoRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    const st = safeLstat(cur);
+    if (st && st.isSymbolicLink()) {
+      throw new Error(`refusing to access symlinked verify path: ${relPath}`);
+    }
+  }
+  return cur;
+}
+
+export function revokeStamp(repoRoot) {
+  const stampPath = assertSafeVerifyPath(repoRoot, STAMP_REL);
+  rmSync(stampPath, { force: true });
+}
+
 function atomicWriteText(targetPath, text) {
   mkdirSync(dirname(targetPath), { recursive: true });
   const temp = join(dirname(targetPath), `.${basename(targetPath)}.${randomUUID()}.tmp`);
@@ -428,6 +458,7 @@ const DOCS_ONLY_FORBIDDEN_EXT_RE =
 const DOCS_ONLY_ALLOWED_PATTERNS = [
   "*.md",
   "docs/**",
+  "packages/*/README.md",
   ".harness/README.md",
   ".harness/manifest.json",
   ".harness/rules/**",
@@ -474,6 +505,7 @@ export function isDocsOnlyDiff(changedPaths) {
     const p = normalizeRel(raw);
     if (!p) return false;
     if (DOCS_ONLY_FORBIDDEN_EXT_RE.test(p)) return false;
+    if (matchesGlob(p, "packages/*/README.md")) continue;
     if (DOCS_ONLY_DENIED_PATTERNS.some((pat) => matchesGlob(p, pat))) return false;
     if (!DOCS_ONLY_ALLOWED_PATTERNS.some((pat) => matchesGlob(p, pat))) return false;
   }
@@ -1464,7 +1496,9 @@ function classifyGitAddScope(args, targetDir) {
   if (hasUpdateFlag && positional.length === 0) return "tracked";
   if (positional.length > 0 && positional.every((p) => p === "." || p === "./") && targetDir) {
     const repoRoot = tryResolveRepoRoot(targetDir);
-    if (repoRoot !== null && safeRealpath(targetDir) === repoRoot) return "all";
+    if (repoRoot !== null && safeRealpath(targetDir) === repoRoot) {
+      return hasUpdateFlag && !hasAllFlag ? "tracked" : "all";
+    }
   }
   return "selective";
 }
@@ -1624,11 +1658,36 @@ function labelListContainsGateChange(rawValue) {
     .some((part) => part.trim().toLowerCase() === "gate-change");
 }
 
-function parseGhApiMethodAndBody(args) {
+const GH_API_FLAGS_WITH_ARG = new Set([
+  "-X",
+  "--method",
+  "-H",
+  "--header",
+  "-f",
+  "-F",
+  "--field",
+  "--raw-field",
+  "--input",
+  "-q",
+  "--jq",
+  "-t",
+  "--template",
+  "-p",
+  "--preview",
+  "--cache",
+  "--hostname",
+]);
+
+function parseGhApiDetails(args) {
   let method = null;
   let hasBodyFlag = false;
+  let endpoint = "";
   for (let i = 0; i < args.length; i++) {
     const tok = args[i];
+    if (tok === "--") {
+      if (!endpoint && i + 1 < args.length) endpoint = args[i + 1];
+      break;
+    }
     if (tok === "-X" || tok === "--method") {
       if (i + 1 < args.length) method = args[++i].toUpperCase();
       continue;
@@ -1646,7 +1705,13 @@ function parseGhApiMethodAndBody(args) {
       tok === "-F" ||
       tok === "--field" ||
       tok === "--raw-field" ||
-      tok === "--input" ||
+      tok === "--input"
+    ) {
+      hasBodyFlag = true;
+      i += 1;
+      continue;
+    }
+    if (
       tok.startsWith("--field=") ||
       tok.startsWith("--raw-field=") ||
       tok.startsWith("--input=") ||
@@ -1654,9 +1719,20 @@ function parseGhApiMethodAndBody(args) {
       (tok.startsWith("-F") && tok.length > 2)
     ) {
       hasBodyFlag = true;
+      continue;
     }
+    if (GH_API_FLAGS_WITH_ARG.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    if (!endpoint) endpoint = tok;
   }
-  return { method, hasBodyFlag };
+  const cleanEndpoint = endpoint
+    .split("?")[0]
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+  return { method, hasBodyFlag, endpoint: cleanEndpoint };
 }
 
 export function findGateChangeLabelAttempt(command, { windowsShell = false, depth = 0 } = {}) {
@@ -1721,10 +1797,17 @@ export function findGateChangeLabelAttempt(command, { windowsShell = false, dept
       }
     } else if (sub === "api") {
       const apiArgs = args.slice(1);
-      const joined = apiArgs.join(" ").toLowerCase();
-      if (!joined.includes("gate-change")) continue;
-      const { method, hasBodyFlag } = parseGhApiMethodAndBody(apiArgs);
+      const joined = apiArgs.join(" ");
+      if (!joined.toLowerCase().includes("gate-change")) continue;
+      const { method, hasBodyFlag, endpoint } = parseGhApiDetails(apiArgs);
       if (method === "GET" || method === "HEAD" || method === "DELETE") continue;
+      if (endpoint.endsWith("/comments") || endpoint.endsWith("/reviews")) continue;
+      if (endpoint === "graphql") {
+        if (/\bmutation\b/i.test(joined)) {
+          return "`gh api` may not attach `gate-change` label";
+        }
+        continue;
+      }
       if (method !== null || hasBodyFlag) {
         return "`gh api` may not attach `gate-change` label";
       }
@@ -1804,7 +1887,12 @@ function isReadonlyShellSegment(tokens, { windowsNames = false, hasOutputRedir =
       }
       break;
     }
-    if (args[i] === "run" && args[i + 1] && READONLY_NPM_RUN_SCRIPTS.has(args[i + 1])) {
+    if (
+      args[i] === "run" &&
+      args[i + 1] &&
+      READONLY_NPM_RUN_SCRIPTS.has(args[i + 1]) &&
+      i + 2 === args.length
+    ) {
       return true;
     }
     return false;
@@ -1822,7 +1910,20 @@ function isReadonlyShellSegment(tokens, { windowsNames = false, hasOutputRedir =
       }
       break;
     }
-    if (args[i] === "vitest" && args[i + 1] === "run") return true;
+    if (args[i] === "vitest" && args[i + 1] === "run") {
+      const vitestArgs = args.slice(i + 2);
+      const hasMutatingFlag = vitestArgs.some(
+        (t) =>
+          t === "-u" ||
+          t === "--update" ||
+          t === "--outputFile" ||
+          t === "--mergeReports" ||
+          t.startsWith("--update=") ||
+          t.startsWith("-u=") ||
+          t.startsWith("--outputFile="),
+      );
+      return !hasMutatingFlag;
+    }
     return false;
   }
   return false;
@@ -2032,21 +2133,19 @@ export function resolveBaseSha(repoRoot, explicitBase = null) {
 export function collectChangedPaths(repoRoot, baseSha) {
   const paths = new Set();
   if (baseSha !== "UNBORN") {
+    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", baseSha])) {
+      paths.add(p);
+    }
+  } else {
     for (const p of gitNameSet(repoRoot, [
       "diff",
+      "--cached",
       "--no-renames",
       "--name-only",
       "-z",
-      `${baseSha}...HEAD`,
     ])) {
       paths.add(p);
     }
-    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "HEAD"])) {
-      paths.add(p);
-    }
-  }
-  for (const p of gitNameSet(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"])) {
-    paths.add(p);
   }
   for (const p of gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"])) {
     paths.add(p);
@@ -2129,9 +2228,10 @@ export function computeTreeFingerprint(repoRoot) {
 function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
   const wtKeys = Object.keys(wtDigests).sort();
 
-  // `git add -A` (or `git add .` at repo root) immediately followed by `&& git commit`:
-  // stages all tracked + untracked files, matching `wtDigests`.
-  if (inv.precededByAllStage) return { ok: true, reason: "" };
+  const fmtPreview = (list) => {
+    const preview = list.slice(0, 3).join(", ");
+    return list.length > 3 ? `${preview} (+${list.length - 3} more)` : preview;
+  };
 
   let untracked;
   let unstaged;
@@ -2154,23 +2254,8 @@ function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
     return { ok: false, reason: "could not verify committed tree parity (git diff failed)" };
   }
 
-  const fmtPreview = (list) => {
-    const preview = list.slice(0, 3).join(", ");
-    return list.length > 3 ? `${preview} (+${list.length - 3} more)` : preview;
-  };
-
-  if (inv.commitAllFlag || inv.precededByTrackedStage) {
-    if (untracked.length > 0) {
-      return {
-        ok: false,
-        reason:
-          `untracked files will not be included by tracked-only commit: ${fmtPreview(untracked)} ` +
-          "(stage them with `git add` before committing so the committed tree matches the verified working tree)",
-      };
-    }
-    return { ok: true, reason: "" };
-  }
-
+  // Explicit pathspecs MUST be checked before `precededByAllStage` so
+  // `git add -A && git commit -m "..." -- src/only-one.ts` cannot commit a partial tree!
   if (inv.pathspecs.length > 0) {
     const cwd = inv.commandCwd || familyRoot;
     const relSpecs = [];
@@ -2196,10 +2281,26 @@ function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
           "(commit the entire verified change set together)",
       };
     }
-    if (untracked.length > 0) {
+    if (!inv.precededByAllStage && untracked.length > 0) {
       return {
         ok: false,
         reason: `untracked files are not staged for pathspec commit: ${fmtPreview(untracked)}`,
+      };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  // `git add -A` (or `git add .` at repo root) immediately followed by `&& git commit`
+  // without restricting pathspecs stages all tracked + untracked files, matching `wtDigests`.
+  if (inv.precededByAllStage) return { ok: true, reason: "" };
+
+  if (inv.commitAllFlag || inv.precededByTrackedStage) {
+    if (untracked.length > 0) {
+      return {
+        ok: false,
+        reason:
+          `untracked files will not be included by tracked-only commit: ${fmtPreview(untracked)} ` +
+          "(stage them with `git add` before committing so the committed tree matches the verified working tree)",
       };
     }
     return { ok: true, reason: "" };
@@ -2236,6 +2337,7 @@ export function writeStamp(
   {
     tier = "full",
     allowGateChange = false,
+    baseSha = null,
     stages = null,
     skippedTests = 0,
     expectedHeadSha = null,
@@ -2245,27 +2347,35 @@ export function writeStamp(
   if (tier !== "full" && tier !== "docs") {
     throw new Error(`invalid stamp tier: ${tier}`);
   }
+  const stampPath = assertSafeVerifyPath(repoRoot, STAMP_REL);
   const { headSha, treeFingerprint } = computeTreeFingerprint(repoRoot);
   if (expectedHeadSha !== null && headSha !== expectedHeadSha) return null;
   if (expectedFingerprint !== null && treeFingerprint !== expectedFingerprint) return null;
 
+  const effectiveBaseSha = baseSha ?? resolveBaseSha(repoRoot);
   const effectiveStages =
     Array.isArray(stages) && stages.length > 0 ? [...stages] : [...REQUIRED_STAGES[tier]];
   const payload = {
     head_sha: headSha,
     tree_fingerprint: treeFingerprint,
+    base_sha: effectiveBaseSha,
     tier,
     allow_gate_change: Boolean(allowGateChange),
     stages: effectiveStages,
     skipped_tests: Number.isInteger(skippedTests) && skippedTests >= 0 ? skippedTests : 0,
     created_at: utcNowIso(),
   };
-  atomicWriteText(join(repoRoot, STAMP_REL), JSON.stringify(payload, null, 2) + "\n");
+  atomicWriteText(stampPath, JSON.stringify(payload, null, 2) + "\n");
   return payload;
 }
 
 export function verifyStamp(repoRoot, { snapshot = null, requireFull = false } = {}) {
-  const stampPath = join(repoRoot, STAMP_REL);
+  let stampPath;
+  try {
+    stampPath = assertSafeVerifyPath(repoRoot, STAMP_REL);
+  } catch (err) {
+    return { ok: false, reason: err.message, stamp: null };
+  }
   const st = safeLstat(stampPath);
   if (!st) {
     return {
@@ -2333,12 +2443,18 @@ export function verifyStamp(repoRoot, { snapshot = null, requireFull = false } =
 
 // ---- session store & audit log -------------------------------------------
 
-function sessionFilePath(repoRoot, sessionId) {
+const MAX_TOTAL_STOP_BLOCKS = 6;
+
+function sessionFileRel(sessionId) {
   const sidHash = createHash("sha256")
     .update(String(sessionId || "default"), "utf8")
     .digest("hex")
     .slice(0, 16);
-  return join(repoRoot, SESSIONS_DIR_REL, `${sidHash}.json`);
+  return `${SESSIONS_DIR_REL}/${sidHash}.json`;
+}
+
+function sessionFilePath(repoRoot, sessionId) {
+  return join(repoRoot, sessionFileRel(sessionId));
 }
 
 function defaultSessionState(sessionId, client = "unknown") {
@@ -2353,11 +2469,21 @@ function defaultSessionState(sessionId, client = "unknown") {
     ran_shell_mutator: false,
     commit_blocks: 0,
     stop_blocks: 0,
+    total_stop_blocks: 0,
+    last_stop_signature: "",
     updated_at: "",
   };
 }
 
-function loadSessionFile(filePath) {
+function loadSessionFile(filePath, repoRoot = null) {
+  if (repoRoot) {
+    const rel = relative(repoRoot, filePath).replaceAll("\\", "/");
+    try {
+      assertSafeVerifyPath(repoRoot, rel);
+    } catch {
+      return null;
+    }
+  }
   const st = safeLstat(filePath);
   if (!st || st.isSymbolicLink() || !st.isFile()) return null;
   let raw;
@@ -2384,13 +2510,16 @@ function loadSessionFile(filePath) {
     ran_shell_mutator: Boolean(raw.ran_shell_mutator),
     commit_blocks: Number.isInteger(raw.commit_blocks) ? raw.commit_blocks : 0,
     stop_blocks: Number.isInteger(raw.stop_blocks) ? raw.stop_blocks : 0,
+    total_stop_blocks: Number.isInteger(raw.total_stop_blocks) ? raw.total_stop_blocks : 0,
+    last_stop_signature: String(raw.last_stop_signature || ""),
     updated_at: String(raw.updated_at || ""),
   };
 }
 
 function loadSession(repoRoot, sessionId, client = "unknown") {
   return (
-    loadSessionFile(sessionFilePath(repoRoot, sessionId)) ?? defaultSessionState(sessionId, client)
+    loadSessionFile(sessionFilePath(repoRoot, sessionId), repoRoot) ??
+    defaultSessionState(sessionId, client)
   );
 }
 
@@ -2407,13 +2536,13 @@ function saveSession(repoRoot, session) {
     ran_shell_mutator: session.ran_shell_mutator,
     commit_blocks: session.commit_blocks,
     stop_blocks: session.stop_blocks,
+    total_stop_blocks: session.total_stop_blocks,
+    last_stop_signature: session.last_stop_signature,
     updated_at: session.updated_at,
   };
   try {
-    atomicWriteText(
-      sessionFilePath(repoRoot, session.session_id),
-      JSON.stringify(payload, null, 2) + "\n",
-    );
+    const safePath = assertSafeVerifyPath(repoRoot, sessionFileRel(session.session_id));
+    atomicWriteText(safePath, JSON.stringify(payload, null, 2) + "\n");
     return true;
   } catch {
     return false;
@@ -2421,7 +2550,12 @@ function saveSession(repoRoot, session) {
 }
 
 function loadActiveOtherSessions(repoRoot, currentSessionId) {
-  const sessionsDir = join(repoRoot, SESSIONS_DIR_REL);
+  let sessionsDir;
+  try {
+    sessionsDir = assertSafeVerifyPath(repoRoot, SESSIONS_DIR_REL);
+  } catch {
+    return [];
+  }
   if (!existsSync(sessionsDir)) return [];
   const currentName = basename(sessionFilePath(repoRoot, currentSessionId));
   const nowMs = Date.now();
@@ -2435,7 +2569,7 @@ function loadActiveOtherSessions(repoRoot, currentSessionId) {
   for (const name of entries) {
     if (name === currentName || !name.endsWith(".json")) continue;
     const full = join(sessionsDir, name);
-    const state = loadSessionFile(full);
+    const state = loadSessionFile(full, repoRoot);
     if (!state) continue;
     let tsMs = parseIsoMs(state.updated_at);
     if (tsMs === null) {
@@ -2452,8 +2586,8 @@ function loadActiveOtherSessions(repoRoot, currentSessionId) {
 }
 
 function appendGateLog(repoRoot, entry) {
-  const logPath = join(repoRoot, GATE_LOG_REL);
   try {
+    const logPath = assertSafeVerifyPath(repoRoot, GATE_LOG_REL);
     mkdirSync(dirname(logPath), { recursive: true });
     appendFileSync(logPath, JSON.stringify(entry) + "\n", "utf8");
   } catch {
@@ -2461,7 +2595,10 @@ function appendGateLog(repoRoot, entry) {
   }
 }
 
-function writeNeedsHuman(repoRoot, { headSha, fingerprint, reasons, effectiveDelta }) {
+function writeNeedsHuman(
+  repoRoot,
+  { headSha, fingerprint, reasons, effectiveDelta, failureSignature = "" },
+) {
   const fp12 = fingerprint.slice(0, 12);
   const deltaLines =
     [...effectiveDelta]
@@ -2470,18 +2607,38 @@ function writeNeedsHuman(repoRoot, { headSha, fingerprint, reasons, effectiveDel
       .join("\n") || "- (none)";
   const reasonLines =
     reasons.map((r) => `- ${r}`).join("\n") || "- verification gate circuit breaker";
+  const sigLine = failureSignature ? `- **REPEATED-FAILURE**: \`${failureSignature}\`\n` : "";
   const content =
     "# NEEDS HUMAN REVIEW\n\n" +
     `- **HEAD-SHA**: \`${headSha}\`\n` +
     `- **TREE-FINGERPRINT**: \`${fingerprint}\` (\`${fp12}\`)\n` +
+    sigLine +
     `- **TIMESTAMP**: \`${utcNowIso()}\`\n\n` +
     "## Why the Stop gate escalated\n\n" +
-    "The verification gate blocked 3 consecutive stop attempts in this session.\n\n" +
+    "The verification gate circuit breaker tripped after repeated unverified stop attempts.\n\n" +
     `${reasonLines}\n\n` +
     "## Unverified working-tree delta\n\n" +
     `${deltaLines}\n`;
   try {
-    atomicWriteText(join(repoRoot, NEEDS_HUMAN_REL), content);
+    const nhPath = assertSafeVerifyPath(repoRoot, NEEDS_HUMAN_REL);
+    atomicWriteText(nhPath, content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeBlockedEvidence(repoRoot, { headSha, fingerprint, reasons }) {
+  const reasonSummary = reasons.join("; ") || "stop verification circuit breaker tripped";
+  const content =
+    "VERDICT: BLOCKED\n" +
+    `HEAD-SHA: ${headSha}\n` +
+    `TREE-FINGERPRINT: ${fingerprint}\n` +
+    "GATE-CHANGE: none\n" +
+    `NOT-CHECKED: ${reasonSummary} (see .verify/NEEDS-HUMAN.md)\n`;
+  try {
+    const evPath = assertSafeVerifyPath(repoRoot, EVIDENCE_REL);
+    atomicWriteText(evPath, content);
     return true;
   } catch {
     return false;
@@ -2585,7 +2742,13 @@ export function loadChecksConfig(repoRoot, baseSha) {
     return { specs: wtSpecs, bootstrapFallback, warnings };
   }
 
-  // Merge base + working tree so no base check `id` or `when` glob can be dropped.
+  // Merge base + working tree so no base check `id` or `when` glob can be dropped,
+  // while preserving strengthened working-tree check/why guidance.
+  const combineGuidance = (baseText, wtText) => {
+    if (!wtText || wtText === baseText) return baseText;
+    if (wtText.includes(baseText)) return wtText;
+    return `${baseText} [Working-tree update: ${wtText}]`;
+  };
   const wtById = new Map(wtSpecs.map((s) => [s.id, s]));
   const merged = baseSpecs.map((baseSpec) => {
     const wtSpec = wtById.get(baseSpec.id);
@@ -2597,8 +2760,8 @@ export function loadChecksConfig(repoRoot, baseSha) {
     return {
       id: baseSpec.id,
       when: unionWhen,
-      check: baseSpec.check,
-      why: baseSpec.why,
+      check: combineGuidance(baseSpec.check, wtSpec.check),
+      why: combineGuidance(baseSpec.why, wtSpec.why),
     };
   });
   const baseIds = new Set(baseSpecs.map((s) => s.id));
@@ -3050,8 +3213,17 @@ function validateProofPath(repoRoot, rawPath, fp12) {
   if (st.size <= 0) {
     return { ok: false, reason: `proof file ${JSON.stringify(rawPath)} is empty` };
   }
-  return { ok: true, reason: "" };
+  return { ok: true, reason: "", normalizedRel };
 }
+
+const NON_RUNTIME_LAYER_PATTERNS = [
+  "*.md",
+  "**/*.md",
+  "**/*.d.ts",
+  "src/test/**",
+  "packages/*/test/**",
+  "**/__tests__/**",
+];
 
 function classifyTouchedRuntimeLayers(changedPaths) {
   const layers = new Set();
@@ -3062,7 +3234,9 @@ function classifyTouchedRuntimeLayers(changedPaths) {
       layers.add("core");
       continue;
     }
-    if (TEST_FILE_RE.test(p)) continue;
+    if (TEST_FILE_RE.test(p) || NON_RUNTIME_LAYER_PATTERNS.some((pat) => matchesGlob(p, pat))) {
+      continue;
+    }
     if (RUNTIME_UI_PATTERNS.some((pat) => matchesGlob(p, pat))) {
       layers.add("ui");
       continue;
@@ -3074,8 +3248,17 @@ function classifyTouchedRuntimeLayers(changedPaths) {
   return layers;
 }
 
+function isGateOverridableTestViolation(v) {
+  return v.kind === "test-file-deleted" || v.kind.startsWith("test-assertions-removed");
+}
+
 export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot = null } = {}) {
-  const evPath = join(repoRoot, EVIDENCE_REL);
+  let evPath;
+  try {
+    evPath = assertSafeVerifyPath(repoRoot, EVIDENCE_REL);
+  } catch (err) {
+    return { ok: false, reason: err.message, meta: {} };
+  }
   const st = safeLstat(evPath);
   if (st && st.isSymbolicLink()) {
     return { ok: false, reason: ".verify/evidence.md must not be a symlink", meta: {} };
@@ -3100,18 +3283,46 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     };
   }
 
+  const snap = snapshot ?? computeTreeFingerprint(repoRoot);
+
+  // Inspect stamp first so stacked-branch `base_sha` recorded by `verify-check.mjs`
+  // is honored consistently across `evidence-check`, `PreToolUse`, and `Stop`.
+  const preStamp = verifyStamp(repoRoot, { snapshot: snap });
+  if (!preStamp.ok) {
+    return { ok: false, reason: preStamp.reason, meta: {} };
+  }
+  const stampBaseSha =
+    typeof preStamp.stamp?.base_sha === "string" && preStamp.stamp.base_sha.trim()
+      ? preStamp.stamp.base_sha.trim()
+      : null;
+
+  let effectiveBaseArg = explicitBase;
+  if (explicitBase !== null) {
+    let resolvedExplicit;
+    try {
+      resolvedExplicit = resolveBaseSha(repoRoot, explicitBase);
+    } catch (err) {
+      return { ok: false, reason: err.message, meta: {} };
+    }
+    if (stampBaseSha && resolvedExplicit !== stampBaseSha) {
+      return {
+        ok: false,
+        reason:
+          `--base ${JSON.stringify(explicitBase)} (${resolvedExplicit.slice(0, 12)}) does not match ` +
+          `verification stamp base_sha (${stampBaseSha.slice(0, 12)}); re-run verify-check with --base`,
+        meta: {},
+      };
+    }
+  } else if (stampBaseSha && stampBaseSha !== "UNBORN") {
+    effectiveBaseArg = stampBaseSha;
+  }
+
   let report;
   try {
-    report = evaluateTriggers(repoRoot, { explicitBase, snapshot });
+    report = evaluateTriggers(repoRoot, { explicitBase: effectiveBaseArg, snapshot: snap });
   } catch (err) {
     return { ok: false, reason: err.message, meta: {} };
   }
-
-  const snap = {
-    headSha: report.headSha,
-    treeFingerprint: report.treeFingerprint,
-    fp12: report.fp12,
-  };
 
   const evHead = (fields["HEAD-SHA"] || "").trim().replace(/^`|`$/g, "");
   const evFp = (fields["TREE-FINGERPRINT"] || "").trim().replace(/^`|`$/g, "");
@@ -3131,7 +3342,7 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     };
   }
 
-  // Validate stamp matches current tree, required stages, and tier eligibility.
+  // Enforce tier eligibility (`full` required for non-doc diffs).
   const stampCheck = verifyStamp(repoRoot, {
     snapshot: snap,
     requireFull: !report.docsOnly,
@@ -3154,8 +3365,12 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     }
   }
 
-  if (report.testViolations.length > 0) {
-    const sample = report.testViolations[0];
+  const stampAllowGate = Boolean(stampCheck.stamp?.allow_gate_change);
+  const blockingTestViolations = report.testViolations.filter(
+    (v) => !(stampAllowGate && isGateOverridableTestViolation(v)),
+  );
+  if (blockingTestViolations.length > 0) {
+    const sample = blockingTestViolations[0];
     return {
       ok: false,
       reason:
@@ -3171,12 +3386,14 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
   }
 
   const stampSkipped = Number(stampCheck.stamp?.skipped_tests || 0);
-  const testsMentionsNonZeroSkip = /\b[1-9]\d*\s+skipped\b/i.test(testsVal);
+  const skipMatches = [...testsVal.matchAll(/\b(\d+)\s+skipped\b/gi)].map((m) => Number(m[1]));
   if (stampSkipped > 0) {
-    if (/\b0\s+skipped\b/i.test(testsVal)) {
+    if (skipMatches.length === 0 || skipMatches[0] !== stampSkipped) {
       return {
         ok: false,
-        reason: `.verify/evidence.md TESTS claims 0 skipped, but verification stamp recorded ${stampSkipped} runtime skipped test(s)`,
+        reason:
+          `.verify/evidence.md TESTS must accurately report ${stampSkipped} skipped test(s) ` +
+          `(got ${skipMatches.length > 0 ? `${skipMatches[0]} skipped` : "no skip count"})`,
         meta: {},
       };
     }
@@ -3187,7 +3404,7 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
         meta: {},
       };
     }
-  } else if (testsMentionsNonZeroSkip && !isNonemptyExplanation(notChecked)) {
+  } else if (skipMatches.some((n) => n > 0) && !isNonemptyExplanation(notChecked)) {
     return {
       ok: false,
       reason: ".verify/evidence.md NOT-CHECKED must explain skipped tests reported in TESTS",
@@ -3221,7 +3438,6 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
   }
 
   const requiredIds = report.triggeredChecks.map((c) => c.id);
-  const stampAllowGate = Boolean(stampCheck.stamp?.allow_gate_change);
   const needsGateChange = report.gateTouchedPaths.length > 0 || stampAllowGate;
   if (needsGateChange) {
     const gateChange = (fields["GATE-CHANGE"] || "").trim();
@@ -3264,29 +3480,32 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
       meta: {},
     };
   }
+  const validatedNormalized = [];
   for (const cand of proofCandidates) {
     const res = validateProofPath(repoRoot, cand, report.fp12);
     if (!res.ok) return { ok: false, reason: res.reason, meta: {} };
+    validatedNormalized.push(res.normalizedRel);
   }
+  const uniqueProofs = [...new Set(validatedNormalized)];
 
   const touchedLayers = classifyTouchedRuntimeLayers(report.changedPaths);
   if (touchedLayers.has("ui")) {
-    const imageProofs = proofCandidates.filter((p) => IMAGE_PROOF_EXT_RE.test(p));
+    const imageProofs = uniqueProofs.filter((p) => IMAGE_PROOF_EXT_RE.test(p));
     if (imageProofs.length < 2) {
       return {
         ok: false,
         reason:
-          `.verify/evidence.md E2E must cite at least 2 screenshot proof images (.png/.jpg/.jpeg/.webp, light + dark themes) ` +
+          `.verify/evidence.md E2E must cite at least 2 distinct screenshot proof images (.png/.jpg/.jpeg/.webp, light + dark themes) ` +
           `under .verify/proof/${report.fp12}/ for UI runtime changes`,
         meta: {},
       };
     }
   }
   if (touchedLayers.size >= 2) {
-    const nonImageProofs = proofCandidates.filter((p) => !IMAGE_PROOF_EXT_RE.test(p));
+    const nonImageProofs = uniqueProofs.filter((p) => !IMAGE_PROOF_EXT_RE.test(p));
     const nonUiLayerCount = touchedLayers.size - (touchedLayers.has("ui") ? 1 : 0);
     const hasDistinctPerLayer =
-      proofCandidates.length >= touchedLayers.size && nonImageProofs.length >= nonUiLayerCount;
+      uniqueProofs.length >= touchedLayers.size && nonImageProofs.length >= nonUiLayerCount;
     const missingMarkers = [...touchedLayers].filter(
       (layer) => !LAYER_MARKER_RE[layer].test(e2eRaw),
     );
@@ -3330,8 +3549,14 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
 }
 
 export function verifyStopBlocked(repoRoot, { snapshot = null } = {}) {
-  const evPath = join(repoRoot, EVIDENCE_REL);
-  const nhPath = join(repoRoot, NEEDS_HUMAN_REL);
+  let evPath;
+  let nhPath;
+  try {
+    evPath = assertSafeVerifyPath(repoRoot, EVIDENCE_REL);
+    nhPath = assertSafeVerifyPath(repoRoot, NEEDS_HUMAN_REL);
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
   const evSt = safeLstat(evPath);
   const nhSt = safeLstat(nhPath);
   if (!evSt || evSt.isSymbolicLink() || !evSt.isFile()) {
@@ -3785,6 +4010,26 @@ export function evaluateCommitGate(
           }
         }
         if (noneBypass !== null) {
+          // Keep VERDICT: BLOCKED authoritative for commits per AGENTS.md:
+          // a `Verified-by: none` trailer cannot override a recorded BLOCKED verdict.
+          try {
+            const evPath = assertSafeVerifyPath(familyRoot, EVIDENCE_REL);
+            const evSt = safeLstat(evPath);
+            if (evSt && evSt.isFile()) {
+              const evFields = parseEvidenceFields(readFileSync(evPath, "utf8"));
+              if ((evFields.VERDICT || "").trim().toUpperCase() === "BLOCKED") {
+                failures.push({
+                  root: familyRoot,
+                  reason:
+                    "commits remain blocked while .verify/evidence.md records VERDICT: BLOCKED",
+                });
+                continue;
+              }
+            }
+          } catch (err) {
+            failures.push({ root: familyRoot, reason: err.message });
+            continue;
+          }
           sawBypassReason = `Verified-by: none - ${noneBypass}`;
           appendGateLog(familyRoot, {
             timestamp: utcNowIso(),
@@ -3907,8 +4152,8 @@ export function evaluateCommitGate(
       exitCode: 0,
       message:
         `[verify-gate:observe] would block commit: ${reason}. ` +
-        "Run `node scripts/verify-check.mjs` and `dikw-web-verify` before committing " +
-        "(or include a `Verified-by: none - <reason>` trailer).",
+        "Run `node scripts/verify-check.mjs` and `dikw-web-verify` (`VERDICT: PASS`) before committing, " +
+        "or stop via `VERDICT: BLOCKED` + `.verify/NEEDS-HUMAN.md`.",
     };
   }
 
@@ -3921,8 +4166,8 @@ export function evaluateCommitGate(
     exitCode: 2,
     message:
       `[verify-gate:enforce] commit blocked: ${reason}. ` +
-      "Run `node scripts/verify-check.mjs` and `dikw-web-verify` first, " +
-      "or include an explicit `Verified-by: none - <reason>` trailer.",
+      "Run `node scripts/verify-check.mjs` and `dikw-web-verify` (`VERDICT: PASS`) first, " +
+      "or stop via `VERDICT: BLOCKED` + `.verify/NEEDS-HUMAN.md`.",
   };
 }
 
@@ -4212,13 +4457,13 @@ function handlePretool(repoRoot, mode, client) {
     toolName = String(payload.tool_name || "");
     toolInput = payload.tool_input;
     sessionId = String(payload.session_id || "default");
-    shellTools = new Set(["Bash", "exec_command", "shell_command"]);
+    shellTools = new Set(["Bash", "PowerShell", "powershell", "exec_command", "shell_command"]);
     editTools = new Set(["apply_patch", "Edit", "Write"]);
   } else {
     toolName = String(payload.tool_name || "");
     toolInput = payload.tool_input;
     sessionId = String(payload.session_id || "default");
-    shellTools = new Set(["Bash", "exec_command", "shell_command"]);
+    shellTools = new Set(["Bash", "PowerShell", "powershell", "exec_command", "shell_command"]);
     editTools = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
   }
 
@@ -4254,7 +4499,9 @@ function handlePretool(repoRoot, mode, client) {
     : baseCwd;
 
   let windowsShell = false;
-  if (client !== "claude" && process.platform === "win32") {
+  if (toolName.toLowerCase() === "powershell") {
+    windowsShell = true;
+  } else if (client !== "claude" && process.platform === "win32") {
     const shell = toolInput.shell;
     if (typeof shell === "string" && shell.trim()) {
       const stem = basename(shell.trim())
@@ -4354,7 +4601,28 @@ function refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigest
   sess.touched_paths = [];
   sess.ran_shell_mutator = false;
   sess.stop_blocks = 0;
+  sess.total_stop_blocks = 0;
+  sess.last_stop_signature = "";
   return saveSession(targetRoot, sess);
+}
+
+function classifyStopFailureSignature(reasons) {
+  const first = (reasons[0] || "unknown").toLowerCase();
+  if (first.includes("no verification stamp")) return "missing-stamp";
+  if (first.includes("stamp is stale")) return "stale-stamp";
+  if (first.includes("missing required")) return "invalid-stamp-stages";
+  if (first.includes("missing .verify/evidence.md")) return "missing-evidence";
+  if (first.includes("tree-fingerprint is stale")) return "stale-evidence";
+  if (first.includes("head-sha mismatch")) return "evidence-head-mismatch";
+  if (first.includes("verdict must be pass")) return "evidence-verdict";
+  if (first.includes("triggered missing pass")) return "evidence-triggered";
+  if (first.includes("gate-change")) return "evidence-gate-change";
+  if (first.includes("screenshot") || first.includes("proof") || first.includes("runtime layers")) {
+    return "evidence-proof";
+  }
+  if (first.includes("skipped") || first.includes("not-checked")) return "evidence-skips";
+  if (first.includes("test integrity")) return "test-integrity";
+  return first.slice(0, 64);
 }
 
 function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId, payload }) {
@@ -4417,10 +4685,12 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
     return { blocked: false, reason: "" };
   }
 
-  // New user turn resets stop_blocks counter.
+  // New user turn resets stop_blocks counters.
   const contKey = client === "antigravity" ? "continuationActive" : "stop_hook_active";
   if (payload[contKey] === false) {
     sess.stop_blocks = 0;
+    sess.total_stop_blocks = 0;
+    sess.last_stop_signature = "";
   }
 
   let stampRes = verifyStamp(targetRoot, { snapshot });
@@ -4493,32 +4763,50 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
     return { blocked: false, reason: "" };
   }
 
-  if (sess.stop_blocks >= MAX_STOP_BLOCKS) {
-    const saved = writeNeedsHuman(targetRoot, {
+  const failureSignature = classifyStopFailureSignature(reasons);
+  const repeatedSame = sess.last_stop_signature === failureSignature;
+  const sameCount = repeatedSame ? sess.stop_blocks : 0;
+  const shouldTripBreaker =
+    sameCount >= MAX_STOP_BLOCKS || sess.total_stop_blocks >= MAX_TOTAL_STOP_BLOCKS;
+
+  if (shouldTripBreaker) {
+    const savedNh = writeNeedsHuman(targetRoot, {
       headSha,
       fingerprint: currentFp,
       reasons,
       effectiveDelta,
+      failureSignature,
+    });
+    const savedEv = writeBlockedEvidence(targetRoot, {
+      headSha,
+      fingerprint: currentFp,
+      reasons,
     });
     sess.stop_blocks = 0;
+    sess.total_stop_blocks = 0;
+    sess.last_stop_signature = "";
     saveSession(targetRoot, sess);
     appendGateLog(targetRoot, {
       timestamp: utcNowIso(),
-      event: saved ? "stop-circuit-breaker" : "stop-circuit-breaker-write-failed",
+      event: savedNh ? "stop-circuit-breaker" : "stop-circuit-breaker-write-failed",
       mode: effectiveMode,
       session_id: sessionId,
       client,
-      needs_human_saved: saved,
+      failure_signature: failureSignature,
+      needs_human_saved: savedNh,
+      blocked_evidence_saved: savedEv,
     });
     process.stderr.write(
-      saved
-        ? `[verify-stop:enforce] circuit breaker tripped after ${MAX_STOP_BLOCKS} blocks; wrote .verify/NEEDS-HUMAN.md and allowing stop.\n`
-        : `[verify-stop:enforce] circuit breaker tripped after ${MAX_STOP_BLOCKS} blocks; FAILED to save .verify/NEEDS-HUMAN.md (allowing stop fail-open).\n`,
+      savedNh
+        ? `[verify-stop:enforce] circuit breaker tripped (${failureSignature}); wrote .verify/NEEDS-HUMAN.md and VERDICT: BLOCKED in .verify/evidence.md and allowing stop.\n`
+        : `[verify-stop:enforce] circuit breaker tripped (${failureSignature}); FAILED to save .verify/NEEDS-HUMAN.md (allowing stop fail-open).\n`,
     );
     return { blocked: false, reason: "" };
   }
 
-  sess.stop_blocks += 1;
+  sess.stop_blocks = sameCount + 1;
+  sess.total_stop_blocks += 1;
+  sess.last_stop_signature = failureSignature;
   if (!saveSession(targetRoot, sess)) {
     process.stderr.write(
       `[verify-stop:enforce] unable to persist session state under ${SESSIONS_DIR_REL} (read-only sandbox?); failing open to prevent infinite Stop loop.\n`,
@@ -4581,7 +4869,7 @@ function handleStopInner(repoRoot, mode, client) {
   if (!rawCwd || cwdRoot !== null) {
     addTarget(cwdRoot || selfRoot);
     for (const wt of familyWorktrees) {
-      const existing = loadSessionFile(sessionFilePath(wt, sessionId));
+      const existing = loadSessionFile(sessionFilePath(wt, sessionId), wt);
       if (existing && (existing.touched_paths.length > 0 || existing.ran_shell_mutator)) {
         addTarget(wt);
       }
@@ -4590,7 +4878,7 @@ function handleStopInner(repoRoot, mode, client) {
     // Foreign cwd (e.g., dual-workspace `dikw-core`): inspect any family worktree
     // that recorded a session for `sessionId` (baseline or touched/mutated files).
     for (const wt of familyWorktrees) {
-      const existing = loadSessionFile(sessionFilePath(wt, sessionId));
+      const existing = loadSessionFile(sessionFilePath(wt, sessionId), wt);
       if (
         existing &&
         (existing.has_baseline || existing.touched_paths.length > 0 || existing.ran_shell_mutator)
@@ -4801,7 +5089,10 @@ export function main(argv = process.argv.slice(2)) {
       return 1;
     }
     const gateBlocked = report.gateTouchedPaths.length > 0 && !opts.allowGateChange;
-    const blocked = gateBlocked || report.testViolations.length > 0;
+    const blockingTestViolations = report.testViolations.filter(
+      (v) => !(opts.allowGateChange && isGateOverridableTestViolation(v)),
+    );
+    const blocked = gateBlocked || blockingTestViolations.length > 0;
     printTriggerReport(report, { asJson: opts.asJson, blocked });
     if (gateBlocked) {
       process.stderr.write(

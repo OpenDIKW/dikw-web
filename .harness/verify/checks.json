@@ -62,8 +62,14 @@
     },
     {
       "id": "ui-reader-and-routes",
-      "when": ["src/**", "packages/web-ui/**", "public/**"],
-      "check": "Run dikw-web-verify-frontend in a real browser (light + dark modes, zero console.error/pageerror), verifying #chat canonical routing, Markdown HTML/table sanitizer allowlists (single-line attribute-free non-nested sup/sub), Pixi #graph controls, and runtime public/config.json fallback.",
+      "when": [
+        "src/{App,Root,main}.{ts,tsx}",
+        "src/styles.css",
+        "src/{components,pages,state,utils,config,migrations,telemetry}/**",
+        "packages/web-ui/src/**",
+        "public/**"
+      ],
+      "check": "For runtime UI edits, run dikw-web-verify-frontend in a real browser (light + dark modes, zero console.error/pageerror, saving >=2 screenshots under .verify/proof/<fp12>/), verifying #chat canonical routing, Markdown HTML/table sanitizer allowlists (single-line attribute-free non-nested sup/sub), Pixi #graph controls, and runtime public/config.json fallback (unit-test-only edits do not require browser screenshots).",
       "why": "Mocked jsdom/e2e runs miss real CSS/theme contrast regressions, Pixi canvas rendering issues, and sanitizer edge cases."
     },
     {
@@ -71,6 +77,7 @@
       "when": [
         "packages/web-client/src/core/**",
         "packages/web-client/src/types/index.ts",
+        "packages/web-server/src/agent/{tools,adkTools}.ts",
         "docs/core-contract.md",
         "scripts/smoke-core.mjs",
         "scripts/live-core/**",
@@ -101,6 +108,7 @@
       "when": [
         "AGENTS.md",
         "README.md",
+        "packages/*/README.md",
         "docs/**",
         ".harness/**",
         "scripts/harness-doctor",

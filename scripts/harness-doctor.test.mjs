@@ -252,33 +252,76 @@ describe("in a fresh worktree", () => {
     },
   );
 
-  it("generates PreToolUse and Stop hooks and upgrades SessionStart-only configs cleanly", () => {
+  it("generates PreToolUse and Stop hooks and upgrades legacy configs cleanly", () => {
     const claude = JSON.parse(readFileSync(join(repo, ".claude/settings.json"), "utf8"));
     const codex = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
     const agy = JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"));
 
     expect(claude.hooks.PreToolUse).toHaveLength(1);
-    expect(claude.hooks.Stop[0].hooks[0].command).toContain("claude-stop || true");
+    expect(claude.hooks.PreToolUse[0].matcher).toContain("PowerShell");
+    expect(claude.hooks.Stop[0].hooks[0].command).toContain("'claude-stop'");
+    expect(claude.hooks.Stop[0].hooks[0].command).toContain("process.exit(0)");
     expect(codex.hooks.PreToolUse).toHaveLength(1);
-    expect(codex.hooks.Stop[0].hooks[0].command).toContain("codex-stop || true");
+    expect(codex.hooks.Stop[0].hooks[0].command).toContain("'codex-stop'");
+    expect(codex.hooks.Stop[0].hooks[0].command).toContain("process.exit(0)");
     expect(agy["verify-before-commit"].PreToolUse).toHaveLength(2);
-    expect(agy["verify-before-stop"].Stop[0].command).toContain("antigravity-stop || true");
+    expect(agy["verify-before-stop"].Stop[0].command).toContain("'antigravity-stop'");
+    expect(agy["verify-before-stop"].Stop[0].command).toContain("process.exit(0)");
 
-    // Simulate legacy SessionStart-only configs across all three clients.
+    // Simulate legacy SessionStart-only git-alias configs across all three clients.
     writeFileSync(
       join(repo, ".claude/settings.json"),
       JSON.stringify({
         permissions: { allow: ["Bash(npm test)"] },
-        hooks: { SessionStart: claude.hooks.SessionStart },
+        hooks: {
+          SessionStart: [
+            {
+              matcher: "startup|fork",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'git -c "alias.dikw-doctor=!node scripts/harness-doctor session-start claude" dikw-doctor',
+                  statusMessage: "Checking repository harness",
+                },
+              ],
+            },
+          ],
+        },
       }),
     );
     writeFileSync(
       join(repo, ".codex/hooks.json"),
-      JSON.stringify({ hooks: { SessionStart: codex.hooks.SessionStart } }),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            {
+              matcher: "startup|fork",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'git -c "alias.dikw-doctor=!node scripts/harness-doctor session-start codex" dikw-doctor',
+                },
+              ],
+            },
+          ],
+        },
+      }),
     );
     writeFileSync(
       join(repo, ".agents/hooks.json"),
-      JSON.stringify({ "harness-doctor": agy["harness-doctor"] }),
+      JSON.stringify({
+        "harness-doctor": {
+          SessionStart: [
+            {
+              type: "command",
+              command:
+                'git -c "alias.dikw-doctor=!node scripts/harness-doctor session-start antigravity" dikw-doctor',
+            },
+          ],
+        },
+      }),
     );
 
     expect(run(["check"]).status).toBe(1);
@@ -290,6 +333,121 @@ describe("in a fresh worktree", () => {
     expect(upgradedClaude.hooks).toEqual(claude.hooks);
     expect(JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"))).toEqual(codex);
     expect(JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"))).toEqual(agy);
+  });
+
+  it("executes generated hook commands across all three clients from a foreign sibling git repo", () => {
+    for (const script of ["scripts/verify-hook.mjs", "scripts/check-gate-integrity.mjs"]) {
+      cpSync(join(source, script), join(repo, script));
+    }
+    exec("git", ["config", "user.email", "test@example.com"]);
+    exec("git", ["config", "user.name", "Test"]);
+    exec("git", ["add", "AGENTS.md"]);
+    exec("git", ["commit", "-q", "-m", "init"]);
+
+    const foreignRepo = join(temp, "foreign-sibling");
+    mkdirSync(join(foreignRepo, ".harness"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: foreignRepo, env: childEnv });
+    writeFileSync(
+      join(foreignRepo, ".harness/manifest.json"),
+      JSON.stringify({
+        sessionStart: {
+          name: "harness-doctor",
+          command: "uv run --offline --no-project python scripts/harness-doctor",
+        },
+      }),
+    );
+
+    const claude = JSON.parse(readFileSync(join(repo, ".claude/settings.json"), "utf8"));
+    const codex = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
+    const agy = JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"));
+
+    const runShellHook = (cmd, input, extraEnv = {}) =>
+      spawnSync(cmd, {
+        cwd: foreignRepo,
+        env: { ...childEnv, ...extraEnv },
+        encoding: "utf8",
+        input: JSON.stringify(input),
+        shell: true,
+      });
+
+    // SessionStart across all 3 clients resolves sibling dikw-web worktree cleanly
+    const clSS = runShellHook(claude.hooks.SessionStart[0].hooks[0].command, {
+      session_id: "s-cl",
+      cwd: foreignRepo,
+    });
+    expect(clSS.status, clSS.stderr).toBe(0);
+    expect(JSON.parse(clSS.stdout).hookSpecificOutput.additionalContext).toContain(
+      "harness-doctor: OK",
+    );
+
+    const cxSS = runShellHook(codex.hooks.SessionStart[0].hooks[0].command, {
+      session_id: "s-cx",
+      cwd: foreignRepo,
+    });
+    expect(cxSS.status, cxSS.stderr).toBe(0);
+    expect(JSON.parse(cxSS.stdout).hookSpecificOutput.additionalContext).toContain(
+      "harness-doctor: OK",
+    );
+
+    const agySS = runShellHook(agy["harness-doctor"].SessionStart[0].command, {
+      conversationId: "s-agy",
+      cwd: foreignRepo,
+      workspacePaths: [foreignRepo, repo],
+    });
+    expect(agySS.status, agySS.stderr).toBe(0);
+    expect(JSON.parse(agySS.stdout).injectSteps[0].systemMessage.systemMessage).toBe(
+      "harness-doctor: OK",
+    );
+
+    // PreToolUse across all 3 clients denies gh gate-change from foreign cwd
+    const ghCmd = "gh pr edit 1 --add-label gate-change";
+    const clPre = runShellHook(claude.hooks.PreToolUse[0].hooks[0].command, {
+      session_id: "s-cl",
+      cwd: foreignRepo,
+      tool_name: "Bash",
+      tool_input: { command: ghCmd },
+    });
+    expect(clPre.status).toBe(2);
+    expect(clPre.stderr).toContain("gate-change");
+
+    const cxPre = runShellHook(codex.hooks.PreToolUse[0].hooks[0].command, {
+      session_id: "s-cx",
+      cwd: foreignRepo,
+      tool_name: "Bash",
+      tool_input: { command: ghCmd },
+    });
+    expect(cxPre.status).toBe(0);
+    expect(JSON.parse(cxPre.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+
+    const agyPre = runShellHook(agy["verify-before-commit"].PreToolUse[0].hooks[0].command, {
+      conversationId: "s-agy",
+      cwd: foreignRepo,
+      workspacePaths: [foreignRepo, repo],
+      toolCall: { name: "run_command", args: { CommandLine: ghCmd } },
+    });
+    expect(agyPre.status).toBe(0);
+    expect(JSON.parse(agyPre.stdout).decision).toBe("deny");
+
+    // Stop across all 3 clients runs against dikw-web worktree cleanly and exits 0
+    const clStop = runShellHook(claude.hooks.Stop[0].hooks[0].command, {
+      session_id: "s-cl",
+      cwd: foreignRepo,
+    });
+    expect(clStop.status).toBe(0);
+
+    const cxStop = runShellHook(codex.hooks.Stop[0].hooks[0].command, {
+      session_id: "s-cx",
+      cwd: foreignRepo,
+    });
+    expect(cxStop.status).toBe(0);
+
+    const agyStop = runShellHook(agy["verify-before-stop"].Stop[0].command, {
+      conversationId: "s-agy",
+      cwd: foreignRepo,
+      workspacePaths: [foreignRepo, repo],
+    });
+    expect(agyStop.status).toBe(0);
+    expect(JSON.parse(agyStop.stdout).decision).toBe("allow");
   });
 
   it("validates .harness/verify/checks.json schema and glob patterns", () => {

@@ -95,7 +95,7 @@ jobs:
           git push -u origin "$branch"
           gh pr create \
             --title "chore(live): bump dikw-core verification target to $LATEST" \
-            --body "Automated bump: dikw-core released **$LATEST** (live verification was pinned to \`$CURRENT\`). The \`live-integration\` label runs the full real-core verification on this PR — merge once it and the standard checks are green. See docs/integration-verification.md." \
+            --body "$(printf '%s\n\n## Delivery receipt\n\n- **Verified-by:** none - automated dikw-core version bump (verified by live-integration CI)' "Automated bump: dikw-core released **$LATEST** (live verification was pinned to \`$CURRENT\`). The \`live-integration\` label runs the full real-core verification on this PR — merge once it and the standard checks are green. See docs/integration-verification.md.")" \
             --head "$branch"
           # Add the label as a discrete step (resolved by head branch) so the
           # `labeled` event fires the live-integration workflow on this PR.

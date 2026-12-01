@@ -1,6 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,6 +25,8 @@ import {
   evaluateTriggers,
   findGateChangeLabelAttempt,
   isDocsOnlyDiff,
+  loadChecksConfig,
+  revokeStamp,
   verifyEvidenceDetailed,
   verifyStamp,
   writeStamp,
@@ -467,7 +468,7 @@ describe("evidence-check validation", () => {
       writeValidProofAndEvidence(repo.dir, { proofFiles: ["qa.log"] });
       let res = verifyEvidenceDetailed(repo.dir);
       expect(res.ok).toBe(false);
-      expect(res.reason).toContain("at least 2 screenshot proof images");
+      expect(res.reason).toContain("at least 2 distinct screenshot proof images");
 
       // UI + server edits with only UI screenshots and no server proof/marker -> fail
       mkdirSync(join(repo.dir, "server"), { recursive: true });
@@ -846,6 +847,9 @@ describe("Stop hook clean tree, Swarm attribution, VERDICT: BLOCKED, and 3-block
       });
       expect(tripped.stdout).toBe("");
       expect(existsSync(join(repo.dir, NEEDS_HUMAN_REL))).toBe(true);
+      // Circuit breaker also writes VERDICT: BLOCKED into .verify/evidence.md
+      const evAfterBreaker = readFileSync(join(repo.dir, EVIDENCE_REL), "utf8");
+      expect(evAfterBreaker).toContain("VERDICT: BLOCKED");
 
       // VERDICT: BLOCKED + NEEDS-HUMAN.md containing fp12 allows stop
       const snap = computeTreeFingerprint(repo.dir);
@@ -859,6 +863,15 @@ describe("Stop hook clean tree, Swarm attribution, VERDICT: BLOCKED, and 3-block
           input: JSON.stringify({ session_id: "s-blocked", cwd: repo.dir }),
         }).stdout,
       ).toBe("");
+
+      // While VERDICT: BLOCKED is recorded, even `Verified-by: none - reason` MUST NOT bypass commit gate!
+      const blockedCommit = evaluateCommitGate(repo.dir, {
+        command: 'git commit -m "sneaky" -m "Verified-by: none - try bypass blocked"',
+        sessionId: "s-blocked",
+      });
+      expect(blockedCommit.allowed).toBe(false);
+      expect(blockedCommit.message).toContain("VERDICT: BLOCKED");
+      expect(blockedCommit.message).not.toContain("Verified-by: none");
     } finally {
       repo.cleanup();
     }
@@ -935,14 +948,12 @@ describe("Stop hook dual-workspace, linked-worktree, and read-only sandbox resil
     }
   });
 
-  it("fails open on Stop when .verify/sessions is unwritable (read-only sandbox)", () => {
-    if (process.platform === "win32" || (process.getuid && process.getuid() === 0)) return;
+  it("fails open on Stop when .verify/sessions is unwritable (cross-platform regular file)", () => {
     const repo = makeTempRepo("dikw-vh-ro-");
-    const sessionsDir = join(repo.dir, SESSIONS_DIR_REL);
     try {
-      mkdirSync(sessionsDir, { recursive: true });
+      mkdirSync(join(repo.dir, ".verify"), { recursive: true });
+      writeFileSync(join(repo.dir, SESSIONS_DIR_REL), "not-a-dir\n");
       writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 123;\n");
-      chmodSync(sessionsDir, 0o555);
 
       const st = runHookCli(repo.dir, ["codex-stop"], {
         input: JSON.stringify({ session_id: "ro-s", cwd: repo.dir }),
@@ -951,8 +962,250 @@ describe("Stop hook dual-workspace, linked-worktree, and read-only sandbox resil
       expect(st.stdout).toBe("");
       expect(st.stderr).toContain("failing open");
     } finally {
-      chmodSync(sessionsDir, 0o755);
       repo.cleanup();
+    }
+  });
+});
+
+describe("Round-2 edge-case hardening", () => {
+  it("blocks git add -A && git commit -- <single-file> partial pathspec and git add -u . with untracked files", () => {
+    const repo = makeTempRepo("dikw-vh-r2-parity-");
+    try {
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 2;\n");
+      writeFileSync(join(repo.dir, "README.md"), "# Changed\n");
+      const { verifiedBy } = writeValidProofAndEvidence(repo.dir, {
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- ui-reader-and-routes: PASS — checked",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+      });
+
+      // git add -A && git commit -- src/app.ts omits README.md -> BLOCKED!
+      const partialPathspec = evaluateCommitGate(repo.dir, {
+        command: `git add -A && git commit -m "feat: partial" -m "Verified-by: ${verifiedBy}" -- src/app.ts`,
+      });
+      expect(partialPathspec.allowed).toBe(false);
+      expect(partialPathspec.message).toContain("omits verified working-tree changes");
+
+      // git add -u . at repo root omits untracked files -> BLOCKED!
+      writeFileSync(join(repo.dir, "src/new-untracked.ts"), "export const n = 1;\n");
+      const { verifiedBy: vb2 } = writeValidProofAndEvidence(repo.dir, {
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- ui-reader-and-routes: PASS — checked",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+      });
+      const addUDot = evaluateCommitGate(repo.dir, {
+        command: `git add -u . && git commit -m "feat: u dot" -m "Verified-by: ${vb2}"`,
+      });
+      expect(addUDot.allowed).toBe(false);
+      expect(addUDot.message).toContain("untracked");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("handles Claude PowerShell tool, narrows gh api comments/GraphQL, and flags mutating npm/vitest args", () => {
+    const repo = makeTempRepo("dikw-vh-r2-ps-");
+    try {
+      writeFileSync(join(repo.dir, "README.md"), "# PS\n");
+      repo.git("add", "README.md");
+      const { verifiedBy } = writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        proofFiles: ["qa.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+      });
+
+      // Claude PowerShell tool parses PowerShell `n newlines unconditionally
+      const psAllowed = runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "cl-ps",
+          cwd: repo.dir,
+          tool_name: "PowerShell",
+          tool_input: { command: `git commit -m "docs: ps\`n\`nVerified-by: ${verifiedBy}"` },
+        }),
+      });
+      expect(psAllowed.status).toBe(0);
+
+      // gh api comments/reviews & GraphQL query allowed; GraphQL mutation blocked
+      expect(
+        findGateChangeLabelAttempt(
+          'gh api repos/o/r/issues/42/comments -f body="Please apply gate-change"',
+        ),
+      ).toBeNull();
+      expect(
+        findGateChangeLabelAttempt(
+          "gh api graphql -f query='query { repository { label(name: \"gate-change\") { id } } }'",
+        ),
+      ).toBeNull();
+      expect(
+        findGateChangeLabelAttempt(
+          "gh api graphql -f query='mutation { addLabelsToLabelable(input: { label: \"gate-change\" }) }'",
+        ),
+      ).not.toBeNull();
+
+      // Mutating `npm run lint -- --fix` and `npx vitest run -u` set ran_shell_mutator -> Stop blocks!
+      runHookCli(repo.dir, ["claude-session-start"], {
+        input: JSON.stringify({ session_id: "s-mut", cwd: repo.dir }),
+      });
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-mut",
+          cwd: repo.dir,
+          tool_name: "Bash",
+          tool_input: { command: "npm run lint -- --fix" },
+        }),
+      });
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 55;\n");
+      const stopMut = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-mut", cwd: repo.dir }),
+      });
+      expect(JSON.parse(stopMut.stdout).decision).toBe("block");
+
+      runHookCli(repo.dir, ["claude-session-start"], {
+        input: JSON.stringify({ session_id: "s-vit-u", cwd: repo.dir }),
+      });
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-vit-u",
+          cwd: repo.dir,
+          tool_name: "Bash",
+          tool_input: { command: "npx vitest run -u" },
+        }),
+      });
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 56;\n");
+      const stopVit = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-vit-u", cwd: repo.dir }),
+      });
+      expect(JSON.parse(stopVit.stdout).decision).toBe("block");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("uses net diff vs baseSha, honors stamp base_sha, preserves strengthened checks.json, and allows reviewed test-assertions-removed", () => {
+    const repo = makeTempRepo("dikw-vh-r2-net-");
+    try {
+      // Branch commit touches AGENTS.md, then working tree reverts AGENTS.md to base (absent)
+      writeFileSync(join(repo.dir, "AGENTS.md"), "# temp\n");
+      repo.git("add", "AGENTS.md");
+      repo.git("commit", "--quiet", "-m", "temp touch AGENTS");
+      rmSync(join(repo.dir, "AGENTS.md"));
+      const netReport = evaluateTriggers(repo.dir, { explicitBase: repo.baseSha });
+      expect(netReport.gateTouchedPaths).toEqual([]);
+
+      // Strengthened working-tree check/why text is preserved by loadChecksConfig
+      writeFileSync(
+        join(repo.dir, ".harness/verify/checks.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "secrets-and-redaction",
+              when: ["**"],
+              check: "Verify no secrets leaked and check new token header",
+              why: "New tighter reason",
+            },
+          ],
+        }),
+      );
+      const { specs } = loadChecksConfig(repo.dir, repo.baseSha);
+      const sec = specs.find((s) => s.id === "secrets-and-redaction");
+      expect(sec.check).toBe("Verify no secrets leaked and check new token header");
+      expect(sec.why).toContain("Prevents secret leaks");
+      expect(sec.why).toContain("New tighter reason");
+      repo.git("checkout", "--", ".harness/verify/checks.json");
+
+      // Reviewed test-assertions-removed passes with --allow-gate-change, while .only NEVER passes
+      writeFileSync(
+        join(repo.dir, "src/app.test.ts"),
+        'import { it, expect } from "vitest";\nit("works", () => {\n  expect(1).toBe(1);\n});\n',
+      );
+      expect(runHookCli(repo.dir, ["triggers", "--base", repo.baseSha]).status).toBe(1);
+      expect(
+        runHookCli(repo.dir, ["triggers", "--base", repo.baseSha, "--allow-gate-change"]).status,
+      ).toBe(0);
+
+      // Stacked-branch stamp base_sha mismatch fails evidence-check
+      const headSha = repo.git("rev-parse", "HEAD").trim();
+      writeValidProofAndEvidence(repo.dir, {
+        allowGateChange: true,
+        gateChange: "Reorganized assertions across test files",
+        proofFiles: ["qa.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- ui-reader-and-routes: PASS — checked",
+          "- gate-machinery: PASS — reviewed test reorganization",
+        ],
+      });
+      // Default baseSha === headSha, so passing explicitBase=repo.baseSha (different SHA) fails!
+      const mismatchBase = verifyEvidenceDetailed(repo.dir, { explicitBase: repo.baseSha });
+      expect(mismatchBase.ok).toBe(false);
+      expect(mismatchBase.reason).toContain("does not match verification stamp base_sha");
+      // Matching base_sha succeeds!
+      writeStamp(repo.dir, {
+        tier: "full",
+        allowGateChange: true,
+        baseSha: repo.baseSha,
+        stages: REQUIRED_STAGES.full,
+      });
+      expect(verifyEvidenceDetailed(repo.dir, { explicitBase: repo.baseSha }).ok).toBe(true);
+      expect(headSha).not.toBe(repo.baseSha);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("enforces exact skip count match, deduplicates UI proof paths, excludes non-runtime files, and blocks symlinked .verify", () => {
+    const repo = makeTempRepo("dikw-vh-r2-ev-");
+    const outsideDir = mkdtempSync(join(realpathSync.native(tmpdir()), "dikw-vh-r2-out-"));
+    try {
+      // packages/web-ui/README.md qualifies as docs-only AND does not demand UI screenshots
+      expect(isDocsOnlyDiff(["packages/web-ui/README.md"])).toBe(true);
+      mkdirSync(join(repo.dir, "packages/web-ui"), { recursive: true });
+      writeFileSync(join(repo.dir, "packages/web-ui/README.md"), "# UI pkg\n");
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        proofFiles: ["qa.log"],
+        triggeredLines: ["- secrets-and-redaction: PASS — clean"],
+      });
+      expect(verifyEvidenceDetailed(repo.dir).ok).toBe(true);
+
+      // Duplicate normalized UI screenshot paths (`.verify/...` + `./.verify/...`) count as 1, not 2!
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 99;\n");
+      const snap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["light.png"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/light.png\` — light\n` +
+          `- \`./.verify/proof/${snap.fp12}/light.png\` — duplicate`,
+      });
+      const dupRes = verifyEvidenceDetailed(repo.dir);
+      expect(dupRes.ok).toBe(false);
+      expect(dupRes.reason).toContain("at least 2 distinct screenshot proof images");
+
+      // Exact skip count match: stamp=2, TESTS says 1 skipped -> fail!
+      writeValidProofAndEvidence(repo.dir, {
+        skippedTests: 2,
+        testsLine: "verify-check passed (0 failed, 1 skipped)",
+        notChecked: "- 2 live tests skipped",
+      });
+      const skipMismatch = verifyEvidenceDetailed(repo.dir);
+      expect(skipMismatch.ok).toBe(false);
+      expect(skipMismatch.reason).toContain("accurately report 2 skipped");
+
+      // Symlinked/junction `.verify` directory rejected by writeStamp and revokeStamp
+      rmSync(join(repo.dir, ".verify"), { recursive: true, force: true });
+      symlinkSync(outsideDir, join(repo.dir, ".verify"), "junction");
+      expect(() => writeStamp(repo.dir, { tier: "full" })).toThrow("symlinked verify path");
+      expect(() => revokeStamp(repo.dir)).toThrow("symlinked verify path");
+    } finally {
+      repo.cleanup();
+      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });

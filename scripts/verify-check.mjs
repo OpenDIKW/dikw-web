@@ -13,16 +13,16 @@
 //   node scripts/verify-check.mjs [--full] [--allow-gate-change] [--repo-root <path>] [--base <ref>]
 
 import { spawn } from "node:child_process";
-import { realpathSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import {
-  STAMP_REL,
   collectChangedPaths,
   computeTreeFingerprint,
   isDocsOnlyDiff,
   resolveBaseSha,
+  revokeStamp,
   writeStamp,
 } from "./verify-hook.mjs";
 
@@ -75,8 +75,8 @@ export function buildStages({
   const npxCmd = platform === "win32" ? "npx.cmd" : "npx";
   const gateEnv = {
     GATE_CHECK_WORKTREE: "true",
+    GATE_HAS_OVERRIDE: allowGateChange ? "true" : "false",
     ...(baseSha && baseSha !== "UNBORN" ? { GATE_BASE_REF: baseSha } : {}),
-    ...(allowGateChange ? { GATE_HAS_OVERRIDE: "true" } : {}),
   };
 
   if (tier === "docs") {
@@ -192,9 +192,9 @@ export async function runVerifyCheck({
   platform = process.platform,
   runStage = defaultRunStage,
 } = {}) {
-  // Always revoke any prior stamp before running stages so a failed rerun
-  // cannot leave an earlier passing stamp valid on disk.
-  rmSync(join(repoRoot, STAMP_REL), { force: true });
+  // Always revoke any prior stamp before running stages (rejecting symlinked `.verify`
+  // paths) so a failed rerun cannot leave an earlier passing stamp valid on disk.
+  revokeStamp(repoRoot);
 
   const pre = computeTreeFingerprint(repoRoot);
   const baseSha = resolveBaseSha(repoRoot, explicitBase);
@@ -226,6 +226,7 @@ export async function runVerifyCheck({
   const stamp = writeStamp(repoRoot, {
     tier,
     allowGateChange,
+    baseSha,
     stages: stages.map((s) => s.name),
     skippedTests,
     expectedHeadSha: pre.headSha,

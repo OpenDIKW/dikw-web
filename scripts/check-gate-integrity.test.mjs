@@ -420,8 +420,8 @@ describe("evaluateGate", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("does not flag a brand-new test file that contains skip markers (no base to weaken)", () => {
-    const result = evaluateGate({
+  it("flags unannotated skip markers in a brand-new test file and honors // verify: allow-skip", () => {
+    const unannotated = evaluateGate({
       ...clean,
       modifiedTests: [
         {
@@ -431,7 +431,20 @@ describe("evaluateGate", () => {
         },
       ],
     });
-    expect(result.ok).toBe(true);
+    expect(unannotated.ok).toBe(false);
+    expect(unannotated.violations.map((v) => v.code)).toContain("test-skip-added");
+
+    const annotated = evaluateGate({
+      ...clean,
+      modifiedTests: [
+        {
+          path: "scripts/gate.test.mjs",
+          base: null,
+          head: `it.skip("x", () => {}); // verify: allow-skip - requires external service\n`,
+        },
+      ],
+    });
+    expect(annotated.ok).toBe(true);
   });
 
   it("flags edits to the gate machinery", () => {
@@ -1033,16 +1046,47 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
   it("exempts same-repo dependabot[bot] and scoped github-actions[bot] core bump only", () => {
     const missingCommit = [{ sha: "cccccccccccc", message: "chore: bump dep\n" }];
 
-    // Same-repo dependabot[bot] -> exempt
+    // Same-repo dependabot[bot] -> exempt for bot commit, NOT exempt for human follow-up commit
     expect(
       evaluateCommitTrailers({
-        commits: missingCommit,
+        commits: [
+          {
+            sha: "cccccccccccc",
+            message: "chore: bump dep\n",
+            authorName: "dependabot[bot]",
+            authorEmail: "49699333+dependabot[bot]@users.noreply.github.com",
+          },
+        ],
         prAuthor: "dependabot[bot]",
         headRepo: "opendikw/dikw-web",
         baseRepo: "opendikw/dikw-web",
         changedPaths: ["package.json", "package-lock.json"],
       }).ok,
     ).toBe(true);
+
+    const mixedBotAndHuman = evaluateCommitTrailers({
+      commits: [
+        {
+          sha: "cccccccccccc",
+          message: "chore: bump dep\n",
+          authorName: "dependabot[bot]",
+          authorEmail: "49699333+dependabot[bot]@users.noreply.github.com",
+        },
+        {
+          sha: "dddddddddddd",
+          message: "fix: human follow-up without trailer\n",
+          authorName: "Alice Dev",
+          authorEmail: "alice@example.com",
+        },
+      ],
+      prAuthor: "dependabot[bot]",
+      headRepo: "opendikw/dikw-web",
+      baseRepo: "opendikw/dikw-web",
+      changedPaths: ["package.json", "package-lock.json"],
+    });
+    expect(mixedBotAndHuman.ok).toBe(false);
+    expect(mixedBotAndHuman.violations).toHaveLength(1);
+    expect(mixedBotAndHuman.violations[0].file).toBe("dddddddddddd");
 
     // Fork PR claiming dependabot[bot] -> NOT exempt
     expect(

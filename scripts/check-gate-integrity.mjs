@@ -148,11 +148,107 @@ export function parsePlaywrightCiRetries(src) {
 
 const SKIP_MARKER_RE =
   /(?:\b(?:it|test|describe)\.(?:skip|only|todo)\b)|(?:\b(?:xit|xdescribe|xtest)\b)/g;
+const ALLOW_SKIP_COMMENT_RE = /\/\/\s*verify:\s*allow-skip\s*-\s*(.+?)\s*$/i;
 
 /** Count of `.skip`/`.only`/`.todo` and `xit`/`xdescribe` test-disabling markers. */
 export function countSkipMarkers(src) {
   if (!src) return 0;
   return (src.match(SKIP_MARKER_RE) || []).length;
+}
+
+/**
+ * Quote/comment-aware line scanner for `.skip`/`.only`/`.todo`/`xit`/`xdescribe`/`xtest`.
+ * Ignores markers inside comments and string literals, treats `.only` as never-allowable,
+ * and honors `// verify: allow-skip - <reason>` on the same or immediately preceding line.
+ */
+export function scanSkipMarkersDetailed(src) {
+  if (!src) return { onlyCount: 0, unannotatedSkipCount: 0, annotatedSkipCount: 0 };
+  const lines = String(src).split(/\r?\n/);
+  let inBlockComment = false;
+  let pendingPrevAllowReason = null;
+  let onlyCount = 0;
+  let unannotatedSkipCount = 0;
+  let annotatedSkipCount = 0;
+
+  for (const rawLine of lines) {
+    let code = "";
+    let lineComment = "";
+    let inSingle = false;
+    let inDouble = false;
+    let inTemplate = false;
+
+    for (let i = 0; i < rawLine.length; i += 1) {
+      const ch = rawLine[i];
+      const next = rawLine[i + 1];
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (inSingle || inDouble || inTemplate) {
+        if (ch === "\\" && i + 1 < rawLine.length) {
+          i += 1;
+          continue;
+        }
+        if (inSingle && ch === "'") inSingle = false;
+        else if (inDouble && ch === '"') inDouble = false;
+        else if (inTemplate && ch === "`") inTemplate = false;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        lineComment = rawLine.slice(i);
+        break;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        code += " ";
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        code += " ";
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = true;
+        code += " ";
+        continue;
+      }
+      code += ch;
+    }
+
+    const allowMatch = lineComment.match(ALLOW_SKIP_COMMENT_RE);
+    const sameLineReason = allowMatch && allowMatch[1].trim() ? allowMatch[1].trim() : null;
+
+    if (!code.trim()) {
+      pendingPrevAllowReason = sameLineReason;
+      continue;
+    }
+
+    const effectiveReason = sameLineReason || pendingPrevAllowReason;
+    pendingPrevAllowReason = null;
+
+    SKIP_MARKER_RE.lastIndex = 0;
+    let m;
+    while ((m = SKIP_MARKER_RE.exec(code)) !== null) {
+      if (m[0].endsWith(".only")) {
+        onlyCount += 1;
+      } else if (effectiveReason) {
+        annotatedSkipCount += 1;
+      } else {
+        unannotatedSkipCount += 1;
+      }
+    }
+  }
+
+  return { onlyCount, unannotatedSkipCount, annotatedSkipCount };
 }
 
 // Strip line and block comments so commenting code out is not a way to hide an assertion.
@@ -254,72 +350,6 @@ export function parseVerifyChecksConfig(src) {
 const VERIFIED_BY_FP_RE = /^\S.*,fp:[0-9a-f]{12}$/i;
 const VERIFIED_BY_NONE_RE = /^none\s*-\s*\S.*$/i;
 const CORE_BUMP_BRANCH_RE = /^chore\/bump-dikw-core-\d+\.\d+\.\d+$/;
-const ONLY_MARKER_RE = /\b(?:it|test|describe)\.only\b/;
-
-function stripCommentsAndStrings(src) {
-  if (!src) return "";
-  let out = "";
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  for (let i = 0; i < src.length; i += 1) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out += "\n";
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i += 1;
-      }
-      continue;
-    }
-    if (inSingle || inDouble || inTemplate) {
-      if (ch === "\\" && i + 1 < src.length) {
-        i += 1;
-        continue;
-      }
-      if (inSingle && ch === "'") inSingle = false;
-      else if (inDouble && ch === '"') inDouble = false;
-      else if (inTemplate && ch === "`") inTemplate = false;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      out += " ";
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      out += " ";
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      out += " ";
-      continue;
-    }
-    out += ch;
-  }
-  return out;
-}
 
 /** Parse git trailers from a commit message using `git interpret-trailers --parse`. */
 export function parseCommitTrailers(message) {
@@ -365,36 +395,35 @@ export function evaluateCommitTrailers(input) {
   const sameRepo =
     Boolean(headRepo) && Boolean(baseRepo) && headRepo.toLowerCase() === baseRepo.toLowerCase();
 
-  const isDependabot =
+  const prIsDependabot =
     sameRepo && (prAuthor === "dependabot[bot]" || prAuthor === "app/dependabot");
-  if (isDependabot) {
-    return {
-      ok: true,
-      exempted: true,
-      exemptionReason: "dependabot[bot] same-repo PR",
-      violations: [],
-    };
-  }
 
-  const isCoreBump =
+  const prIsCoreBump =
     sameRepo &&
     (prAuthor === "github-actions[bot]" || prAuthor === "app/github-actions") &&
     CORE_BUMP_BRANCH_RE.test(headRef) &&
     changedPaths.length === 1 &&
     changedPaths[0] === "scripts/live-core/harness.mjs";
-  if (isCoreBump) {
-    return {
-      ok: true,
-      exempted: true,
-      exemptionReason: `github-actions[bot] scoped core bump (${headRef}, scripts/live-core/harness.mjs only)`,
-      violations: [],
-    };
-  }
 
   const violations = [];
+  let exemptedCount = 0;
   for (const commit of commits) {
     const sha = String(commit.sha || "");
     const message = String(commit.message || "");
+    const authorName = String(commit.authorName || "").trim();
+    const authorEmail = String(commit.authorEmail || "")
+      .trim()
+      .toLowerCase();
+
+    const commitExemptDependabot =
+      prIsDependabot &&
+      (!authorName || authorName === "dependabot[bot]" || authorEmail.includes("dependabot[bot]"));
+    const commitExemptCoreBump =
+      prIsCoreBump && (!authorName || authorName === "github-actions[bot]");
+    if (commitExemptDependabot || commitExemptCoreBump) {
+      exemptedCount += 1;
+      continue;
+    }
 
     let trailers;
     try {
@@ -420,10 +449,15 @@ export function evaluateCommitTrailers(input) {
     }
   }
 
+  const allExempted = commits.length > 0 && exemptedCount === commits.length;
   return {
     ok: violations.length === 0,
-    exempted: false,
-    exemptionReason: null,
+    exempted: allExempted,
+    exemptionReason: allExempted
+      ? prIsDependabot
+        ? "dependabot[bot] same-repo PR"
+        : `github-actions[bot] scoped core bump (${headRef}, scripts/live-core/harness.mjs only)`
+      : null,
     violations,
   };
 }
@@ -588,17 +622,29 @@ export function evaluateGate(input) {
     violations.push({ code: "test-file-deleted", file: path, detail: "test file removed" });
   }
   for (const t of input.modifiedTests || []) {
+    const headScan = scanSkipMarkersDetailed(t.head);
     if (t.base == null) {
-      if (t.head && ONLY_MARKER_RE.test(stripCommentsAndStrings(t.head))) {
+      if (headScan.onlyCount > 0) {
         violations.push({
           code: "test-skip-added",
           file: t.path,
           detail: "a `.only` marker was added in a new test file",
         });
+      } else if (headScan.unannotatedSkipCount > 0) {
+        violations.push({
+          code: "test-skip-added",
+          file: t.path,
+          detail:
+            "an unannotated skip/todo marker was added in a new test file (annotate with `// verify: allow-skip - <reason>` if intentional)",
+        });
       }
       continue;
     }
-    if (countSkipMarkers(t.head) > countSkipMarkers(t.base)) {
+    const baseScan = scanSkipMarkersDetailed(t.base);
+    if (
+      headScan.onlyCount > baseScan.onlyCount ||
+      headScan.unannotatedSkipCount > baseScan.unannotatedSkipCount
+    ) {
       violations.push({
         code: "test-skip-added",
         file: t.path,
@@ -1187,6 +1233,8 @@ function main() {
     const commits = shas.map((sha) => ({
       sha,
       message: git(["log", "-1", "--format=%B", sha]),
+      authorName: git(["log", "-1", "--format=%an", sha]).trim(),
+      authorEmail: git(["log", "-1", "--format=%ae", sha]).trim(),
     }));
     const changedPaths = [...new Set(changes.flatMap(({ source, path }) => [source, path]))];
     commitTrailers = {

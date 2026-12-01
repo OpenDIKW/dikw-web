@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "git -c \"alias.dikw-doctor=!node scripts/harness-doctor session-start antigravity\" dikw-doctor"
+        "command": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');let b=Buffer.alloc(0);if(process.stdin.isTTY){}else{try{b=fs.readFileSync(0)}catch{}}const ok=d=>{try{const j=JSON.parse(fs.readFileSync(p.join(d,'.harness','manifest.json'),'utf8'));return j&&j.sessionStart&&j.sessionStart.command==='node scripts/harness-doctor'}catch{return false}};const up=s=>{if(typeof s==='string'&&s){let d=p.resolve(s);for(;;){if(ok(d))return d;const n=p.dirname(d);if(n===d)return'';d=n}}return''};let j={};try{j=JSON.parse(b.toString('utf8'))}catch{}const c=[process.env.CLAUDE_PROJECT_DIR,process.env.CODEX_PROJECT_DIR,process.cwd(),...(Array.isArray(j.workspacePaths)?j.workspacePaths:[]),j.cwd];let r='';for(const x of c){r=up(x);if(r)break}if(r){}else{let d=p.resolve(process.cwd());for(;;){const n=p.dirname(d);if(n===d)break;try{const m=fs.readdirSync(n,{withFileTypes:true}).filter(e=>(e.isDirectory()||e.isSymbolicLink())&&ok(p.join(n,e.name))).map(e=>p.join(n,e.name));if(m.length){if(m.length===1)r=m[0];break}}catch{}d=n}}if(r){}else process.exit(0);const s=cp.spawnSync(process.execPath,[p.join(r,'scripts','harness-doctor'),'session-start','antigravity'],{cwd:r,input:b,stdio:['pipe','inherit','inherit']});process.exit(s.status??0)\""
       }
     ]
   },
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs antigravity-pretool\" dikw-verify"
+            "command": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');let b=Buffer.alloc(0);if(process.stdin.isTTY){}else{try{b=fs.readFileSync(0)}catch{}}const ok=d=>{try{const j=JSON.parse(fs.readFileSync(p.join(d,'.harness','manifest.json'),'utf8'));return j&&j.sessionStart&&j.sessionStart.command==='node scripts/harness-doctor'}catch{return false}};const up=s=>{if(typeof s==='string'&&s){let d=p.resolve(s);for(;;){if(ok(d))return d;const n=p.dirname(d);if(n===d)return'';d=n}}return''};let j={};try{j=JSON.parse(b.toString('utf8'))}catch{}const c=[process.env.CLAUDE_PROJECT_DIR,process.env.CODEX_PROJECT_DIR,process.cwd(),...(Array.isArray(j.workspacePaths)?j.workspacePaths:[]),j.cwd];let r='';for(const x of c){r=up(x);if(r)break}if(r){}else{let d=p.resolve(process.cwd());for(;;){const n=p.dirname(d);if(n===d)break;try{const m=fs.readdirSync(n,{withFileTypes:true}).filter(e=>(e.isDirectory()||e.isSymbolicLink())&&ok(p.join(n,e.name))).map(e=>p.join(n,e.name));if(m.length){if(m.length===1)r=m[0];break}}catch{}d=n}}if(r){}else process.exit(0);const s=cp.spawnSync(process.execPath,[p.join(r,'scripts','verify-hook.mjs'),'--repo-root',r,'antigravity-pretool'],{cwd:r,input:b,stdio:['pipe','inherit','inherit']});process.exit(s.status??0)\""
           }
         ]
       },
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs antigravity-pretool\" dikw-verify"
+            "command": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');let b=Buffer.alloc(0);if(process.stdin.isTTY){}else{try{b=fs.readFileSync(0)}catch{}}const ok=d=>{try{const j=JSON.parse(fs.readFileSync(p.join(d,'.harness','manifest.json'),'utf8'));return j&&j.sessionStart&&j.sessionStart.command==='node scripts/harness-doctor'}catch{return false}};const up=s=>{if(typeof s==='string'&&s){let d=p.resolve(s);for(;;){if(ok(d))return d;const n=p.dirname(d);if(n===d)return'';d=n}}return''};let j={};try{j=JSON.parse(b.toString('utf8'))}catch{}const c=[process.env.CLAUDE_PROJECT_DIR,process.env.CODEX_PROJECT_DIR,process.cwd(),...(Array.isArray(j.workspacePaths)?j.workspacePaths:[]),j.cwd];let r='';for(const x of c){r=up(x);if(r)break}if(r){}else{let d=p.resolve(process.cwd());for(;;){const n=p.dirname(d);if(n===d)break;try{const m=fs.readdirSync(n,{withFileTypes:true}).filter(e=>(e.isDirectory()||e.isSymbolicLink())&&ok(p.join(n,e.name))).map(e=>p.join(n,e.name));if(m.length){if(m.length===1)r=m[0];break}}catch{}d=n}}if(r){}else process.exit(0);const s=cp.spawnSync(process.execPath,[p.join(r,'scripts','verify-hook.mjs'),'--repo-root',r,'antigravity-pretool'],{cwd:r,input:b,stdio:['pipe','inherit','inherit']});process.exit(s.status??0)\""
           }
         ]
       }
@@ -33,7 +33,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "git -c \"alias.dikw-stop=!node scripts/verify-hook.mjs antigravity-stop || true\" dikw-stop"
+        "command": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');let b=Buffer.alloc(0);if(process.stdin.isTTY){}else{try{b=fs.readFileSync(0)}catch{}}const ok=d=>{try{const j=JSON.parse(fs.readFileSync(p.join(d,'.harness','manifest.json'),'utf8'));return j&&j.sessionStart&&j.sessionStart.command==='node scripts/harness-doctor'}catch{return false}};const up=s=>{if(typeof s==='string'&&s){let d=p.resolve(s);for(;;){if(ok(d))return d;const n=p.dirname(d);if(n===d)return'';d=n}}return''};let j={};try{j=JSON.parse(b.toString('utf8'))}catch{}const c=[process.env.CLAUDE_PROJECT_DIR,process.env.CODEX_PROJECT_DIR,process.cwd(),...(Array.isArray(j.workspacePaths)?j.workspacePaths:[]),j.cwd];let r='';for(const x of c){r=up(x);if(r)break}if(r){}else{let d=p.resolve(process.cwd());for(;;){const n=p.dirname(d);if(n===d)break;try{const m=fs.readdirSync(n,{withFileTypes:true}).filter(e=>(e.isDirectory()||e.isSymbolicLink())&&ok(p.join(n,e.name))).map(e=>p.join(n,e.name));if(m.length){if(m.length===1)r=m[0];break}}catch{}d=n}}if(r){}else process.exit(0);const s=cp.spawnSync(process.execPath,[p.join(r,'scripts','verify-hook.mjs'),'--repo-root',r,'antigravity-stop'],{cwd:r,input:b,stdio:['pipe','inherit','inherit']});process.exit(0)\""
       }
     ]
   }

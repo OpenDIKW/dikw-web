@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,6 +96,7 @@ describe("buildStages", () => {
     ]);
     expect(stagesNoFlag.find((s) => s.name === "check:gate")?.env).toEqual({
       GATE_CHECK_WORKTREE: "true",
+      GATE_HAS_OVERRIDE: "false",
       GATE_BASE_REF: "abc123",
     });
     for (const s of stagesNoFlag.filter((st) => st.name !== "check:gate")) {
@@ -166,6 +168,7 @@ describe("runVerifyCheck", () => {
       expect(stamp.tier).toBe("docs");
       expect(stamp.allow_gate_change).toBe(false);
       expect(stamp.skipped_tests).toBe(0);
+      expect(stamp.base_sha).toMatch(/^[0-9a-f]{40}$/);
       expect(stamp.stages).toEqual(ran);
     } finally {
       repo.cleanup();
@@ -257,6 +260,23 @@ describe("runVerifyCheck", () => {
       expect(existsSync(join(repo.dir, STAMP_REL))).toBe(false);
     } finally {
       repo.cleanup();
+    }
+  });
+
+  it("refuses to run or delete stamp when .verify is a symlink/junction", async () => {
+    const repo = makeTempGitRepo();
+    const outsideDir = mkdtempSync(join(realpathSync.native(tmpdir()), "dikw-vc-out-"));
+    try {
+      symlinkSync(outsideDir, join(repo.dir, ".verify"), "junction");
+      await expect(
+        runVerifyCheck({
+          repoRoot: repo.dir,
+          runStage: () => 0,
+        }),
+      ).rejects.toThrow("symlinked verify path");
+    } finally {
+      repo.cleanup();
+      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });
