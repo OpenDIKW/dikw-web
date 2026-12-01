@@ -1,23 +1,36 @@
 ---
 paths:
-  - "src/App.tsx"
-  - "src/main.tsx"
-  - "src/Root.tsx"
+  - "vite.config.ts"
+  - "src/{App,main,Root}.tsx"
   - "src/pages/*.tsx"
   - "src/components/GraphCanvas.tsx"
   - "src/utils/graph.ts"
-  - "docs/graph-view.md"
-  - "docs/core-contract.md"
+  - "src/config/{branding,telemetry,connection,mbWebUrl}.ts"
+  - "src/telemetry/**"
+  - "src/migrations/**"
+  - "public/config.example.json"
+  - "packages/web-server/src/agent/{http,vitePlugin}.ts"
+  - "packages/web-client/src/connection/**"
+  - "docs/{graph-view,core-contract,mb-data-migration}.md"
 ---
 
-# Routes and contracts (hash-based)
+# Workbench shell, routes, connection, and runtime config
 
-Read this rule before you change a route, a page, or the core endpoints a page reads.
+Refs: `docs/core-contract.md`, `docs/graph-view.md`, `docs/observability.md`, `docs/mb-data-migration.md`, ADR 0003.
 
-`src/App.tsx` is the workbench shell — sidebar groups, hash routing (`viewFromHash()`), `DikwClient` + `AgentClient` construction, i18n + theme wiring. Pages live in `src/pages/`.
-- `#chat` is the canonical chat route. `#query` must redirect to `#chat` — do not reintroduce a Query UI or `/v1/query` calls (no longer part of the consumed core contract).
-- `#trace` (`TracePage`) is a **hidden** route — reachable by URL only, intentionally absent from the sidebar nav (`hiddenViewIds` in `src/App.tsx`). It shows a per-session conversation alongside an OpenTelemetry span waterfall from `GET /agent/sessions/{id}/traces`. Spans are ephemeral (in-memory `SpanStore`, lost on sidecar restart); the conversation is sourced from the persistent sqlite session store. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` additionally exports the spans via OTLP (resource `service.name=dikw-web`); unset → in-memory only. The full `OTEL_*` env reference, the `dikw.*` metric catalog, the browser-RUM `config.json` block, and a local demo stack (`docker-compose.observability.yml` → Jaeger + Prometheus + Loki + Grafana) live in `docs/observability.md`.
-- Base (`WikiPage`, route `#base` — the legacy `#wiki` hash was removed; unmatched hashes fall back to `#overview`) uses `/v1/base/pages?active=true` and `/v1/base/pages/{path}`, filtered client-side to the `source` + `knowledge` layers only (wisdom has its own `#wisdom` page). Do not use the legacy `/v1/wiki/pages` endpoint. The K-layer wire value is `knowledge` (renamed from `wiki` in dikw-core 0.4.0); the Frontmatter tab (en) / 元信息 (zh-CN) surfaces `PageReadResult.frontmatter` (server-parsed) read-only. The sidebar label and page heading say "Base" in en (matching the `/v1/base/*` core endpoint family) and "知识库" in zh-CN. The Read tab carries a fused **AI translate** toggle (EN→中) shown only for English pages (detected after fetch via CJK ratio, `isEnglishBody`) when `GET /web/translate/health` reports enabled; toggling it renders a paragraph-aligned dual-column `BilingualView` (source left, Chinese right; special blocks — incl. standalone image/figure **lines** (split off even when a hard line break joins a figure to its caption, per `splitMarkdownBlocks`) — render once centered + untranslated, never duplicated per column) driven by `useBilingualReader` over `/web/translate`. Mono and dual-column share one renderer (`packages/web-ui/src/reader/markdown-runtime.ts`, extracted from `MarkdownView`); the translated column uses a `tr-` heading-slug prefix so ids don't collide. Clicking a wikilink in the **translated** column previews the target with its title + summary translated to Chinese (`usePreviewTranslation`, an `AI` badge on the card, same `/web/translate` + IndexedDB cache; silent fallback to the original on failure); source-column / mono clicks preview the original. See `docs/adr/0003-bilingual-reading.md`.
-- Graph (`GraphPage` + `components/GraphCanvas.tsx`) consumes `GET /v1/base/graph?active=true` and renders the full active graph. Only `search` and `hide-orphans` are exposed as client-side filters — the `knowledge` / `source` / `all` scope toggle was removed; do not reintroduce it (see `docs/graph-view.md`). Do not reintroduce browser-side body reads to build graph edges. Rendering uses Pixi.js + d3-force.
-- Overview reads `/v1/health`, `/v1/status`, `/v1/info` — see `docs/core-contract.md` for which fields are authoritative (e.g. wisdom counts come from `health.layer_counts`, not `status.documents_by_layer.wisdom`).
-- `#tasks` (`TasksPage`) is the operational task console. Beyond listing/following tasks, its filter-bar toolbar fires maintenance ops directly: Ingest (`/v1/ingest`), Synth (`/v1/synth`), Lint Propose (`/v1/lint/propose`), and Lint Apply (`/v1/lint/apply`). Lint Apply runs against the currently-selected succeeded `lint.propose` task and applies **all** proposals (`pick:null`, no review gate — unlike Import's reviewed apply). The four buttons are disabled whenever an independent poll of `/v1/tasks` finds any `running`/`pending` task (authoritative, ignores the Status/Op filter). The gate releases when that task reaches a terminal state, or when it is cancelled via the detail-panel **Stop** (`POST /v1/tasks/{id}/cancel`; the detail-panel Follow / Load events still only stream events, no cancel). Because the gate is filter-independent but Stop only acts on the *selected* row, a running task hidden by an active Status/Op filter can't be Stopped until the filter is cleared to select it — otherwise wait for it to finish. After firing, the page selects + follows the new task.
+- **Shell & routes (`src/App.tsx`)**:
+  - `#chat` is canonical; `#query` redirects to `#chat` (no Query UI or `/v1/query`).
+  - `#trace` (`TracePage`) stays hidden (`hiddenViewIds`), pairing SQLite history with ephemeral `/agent/sessions/{id}/traces`.
+  - `#base` (`WikiPage`; `#wiki` removed, unknown → `#overview`) reads `/v1/base/pages?active=true` and `/v1/base/pages/{path}` filtered to `source` + `knowledge` (`#wisdom` separate; never `/v1/wiki/pages`).
+  - English pages (`isEnglishBody`) with `/web/translate/health` enabled show Read-tab **AI translate** (`BilingualView` via `markdown-runtime.ts`, `tr-` slugs, figure/special lines centered untranslated, previews via `usePreviewTranslation`).
+  - `#graph` (`GraphPage`, `GraphCanvas.tsx`, Pixi.js + d3-force) reads `GET /v1/base/graph?active=true`, exposing only `search` + `hide-orphans` (no layer toggles or client edge body reads).
+  - `#overview` uses authoritative fields (`health.layer_counts` for wisdom). `#tasks` disables its 4 ops (`ingest`, `synth`, `lint.propose`, `lint.apply` `pick:null`) while `/v1/tasks` sees `running`/`pending`; **Stop** cancels selected row only.
+- **Connection & dev proxy (auth-off)**:
+  - Default `http://127.0.0.1:8765` proxies `/v1` via Vite (custom URLs dial directly). `agentSidecarPlugin` + `applyDevProxyTarget` mirror `VITE_DIKW_PROXY_TARGET` in dev only for default URL (prod never rewrites).
+  - Settings buffers URL/token, commits `localStorage` (`dikw-web.*`) on Save, Clear resets immediately; never show raw tokens in UI.
+- **Runtime `public/config.json` (branding & RUM)**:
+  - Gitignored (`public/config.example.json` keeps `telemetry.endpoint` empty); missing/malformed falls back to `OpenDIKW`. Only brand text/tab title configurable (`breadcrumbRoot`, `brandSubtitle`, `/opendikw-avatar.png` fixed).
+  - Browser RUM (`initBrowserOtel.ts`, `service.name=dikw-web-browser`): default-off, lazy chunk, `traceparent` on same-origin requests (incl. proxied `/v1`; never collector or cross-origin Core), redacts query/ids (`redactBrowserUrl`), omits `zone.js`.
+- **Legacy `#mb-web` (`src/Root.tsx`)**:
+  - Case-insensitive `#MB-Web`/`#/mb-web` lazily mounts read-only JSON backup (`LegacyMbMigration.tsx`) with zero auth probes/Core calls, never exporting credentials/cache or deleting old data.
+  - `mbWebUrl` allows fixed HTTP(S) URLs without credentials/query/fragment; returning runs fail-closed auth probe.

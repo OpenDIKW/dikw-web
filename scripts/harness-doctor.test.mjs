@@ -191,7 +191,7 @@ describe("in a fresh worktree", () => {
       expect(run(["rules", route]).stdout).toContain(".codex/rules/areas/auth.md");
     }
     expect(run(["rules", "scripts/live-core/run.mjs"]).stdout).toContain(
-      ".codex/rules/areas/testing.md",
+      ".codex/rules/areas/build-and-gates.md",
     );
   });
 

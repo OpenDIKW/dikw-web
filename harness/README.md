@@ -14,9 +14,17 @@ The doctor protects unregistered handlers and malformed hook files in all three 
 
 Skill attachments retain their Git executable bit. On Windows, use the exact `git add --chmod` command from the doctor to stage that bit for new or changed executable attachments and their adapters, then repeat `check`.
 
+## Rule authoring guidelines
+
+Keep canonical rules under `harness/rules/` focused on hard invariants, high-risk pitfalls/prohibitions, and pointers to authoritative `docs/` or ADRs:
+
+- Use short, scannable bullet lists — avoid single-line walls of text or narrative prose.
+- Do not embed volatile release/cohort version numbers or long incident post-mortems (keep those in `docs/`, `CHANGELOG.md`, or ADRs).
+- Keep each rule concise (target `<= 3 KB` and `<= 45` lines) and write canonical rules in English.
+
 ## Client upgrade check
 
-Start a fresh session from a clean checkout with each client. Inspect the startup receipt, the root instructions, the available project skills and the `reviewer` role plus `fixer`. Query the scope for `src/Root.tsx` and open its matching documents. Repeat after changing a generated rule in a scratch checkout; the new session should report its path. Restore with `sync` and repeat `check`.
+Start a fresh session from a clean checkout with each client. Inspect the startup receipt, the root instructions, the available project skills and the `reviewer` role plus `fixer`. Query the scope for `src/Root.tsx` (currently `auth` and `routes`) and open its matching documents. Repeat after changing a generated rule in a scratch checkout; the new session should report its path. Restore with `sync` and repeat `check`.
 
 Use `codex execpolicy check --rules .codex/rules/default.rules -- git push --force origin HEAD` to evaluate the command prefix. Compare with `git push origin HEAD` through the same checker. Record the client versions and actual results when changing the supported baseline.
 
