@@ -73,6 +73,7 @@
   },
   "overrides": {
     "adm-zip": "^0.6.1",
+    "cross-spawn": "^7.1.0",
     "form-data": "^2.5.6",
     "hono": "^4.12.25",
     "@opentelemetry/core": "^2.8.0",
