@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildStages, parseSkippedTestCount, runVerifyCheck } from "./verify-check.mjs";
+import {
+  buildStages,
+  parsePlaywrightPassedCount,
+  parseSkippedTestCount,
+  runVerifyCheck,
+} from "./verify-check.mjs";
 import { STAMP_REL, writeStamp } from "./verify-hook.mjs";
 
 const GIT_LOCAL_ENV_VARS = [
@@ -30,6 +35,11 @@ function cleanGitFixtureEnv() {
   for (const [k, v] of Object.entries(process.env)) {
     if (!GIT_LOCAL_ENV_VARS.includes(k)) env[k] = v;
   }
+  const count = Number(env.GIT_CONFIG_COUNT ?? 0);
+  const safeCount = Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  env[`GIT_CONFIG_KEY_${safeCount}`] = "commit.gpgsign";
+  env[`GIT_CONFIG_VALUE_${safeCount}`] = "false";
+  env.GIT_CONFIG_COUNT = String(safeCount + 1);
   env.GIT_AUTHOR_NAME = "Test";
   env.GIT_AUTHOR_EMAIL = "test@example.invalid";
   env.GIT_COMMITTER_NAME = "Test";
@@ -40,6 +50,12 @@ function cleanGitFixtureEnv() {
 function makeTempGitRepo(prefix = "dikw-verify-check-") {
   const baseTemp = realpathSync.native(tmpdir());
   const dir = mkdtempSync(join(baseTemp, prefix));
+  const cleanup = () => {
+    const owned = realpathSync.native(dir);
+    if (owned.startsWith(baseTemp) && owned.includes(prefix)) {
+      rmSync(owned, { recursive: true, force: true });
+    }
+  };
   const env = cleanGitFixtureEnv();
   const git = (...args) =>
     execFileSync("git", args, {
@@ -48,22 +64,18 @@ function makeTempGitRepo(prefix = "dikw-verify-check-") {
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-  git("init", "--quiet", "-b", "main");
-  writeFileSync(join(dir, "README.md"), "initial\n");
-  mkdirSync(join(dir, "src"), { recursive: true });
-  writeFileSync(join(dir, "src/index.ts"), "export const x = 1;\n");
-  git("add", ".");
-  git("commit", "--quiet", "-m", "initial");
-  return {
-    dir,
-    git,
-    cleanup() {
-      const owned = realpathSync.native(dir);
-      if (owned.startsWith(baseTemp) && owned.includes(prefix)) {
-        rmSync(owned, { recursive: true, force: true });
-      }
-    },
-  };
+  try {
+    git("init", "--quiet", "-b", "main");
+    writeFileSync(join(dir, "README.md"), "initial\n");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/index.ts"), "export const x = 1;\n");
+    git("add", ".");
+    git("commit", "--quiet", "-m", "initial");
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+  return { dir, git, cleanup };
 }
 
 describe("parseSkippedTestCount", () => {
@@ -219,10 +231,71 @@ describe("runVerifyCheck", () => {
       writeFileSync(join(repo.dir, "src/index.ts"), "export const x = 2;\n");
       const resCode = await runVerifyCheck({
         repoRoot: repo.dir,
-        runStage: () => 0,
+        runStage: (stage) =>
+          stage.name === "verify" ? { status: 0, output: "  12 passed (5s)\n" } : 0,
       });
       expect(resCode.ok).toBe(true);
       expect(resCode.tier).toBe("full");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("fails full tier when Playwright E2E reports 0 passed tests (e.g. all skipped)", async () => {
+    expect(
+      parsePlaywrightPassedCount(
+        " Test Files 10 passed (10)\n  Tests 100 passed (100)\n  2 skipped\n",
+      ),
+    ).toBe(0);
+    expect(parsePlaywrightPassedCount("  2 skipped\n  69 passed (42.1s)\n")).toBe(69);
+
+    const repo = makeTempGitRepo();
+    try {
+      writeFileSync(join(repo.dir, "src/index.ts"), "export const x = 99;\n");
+      const res = await runVerifyCheck({
+        repoRoot: repo.dir,
+        runStage: (stage) =>
+          stage.name === "verify"
+            ? {
+                status: 0,
+                output: " Test Files 10 passed (10)\n      Tests 100 passed (100)\n  2 skipped\n",
+              }
+            : 0,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.failedStage).toBe("verify");
+      expect(existsSync(join(repo.dir, STAMP_REL))).toBe(false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("detects ABA edit-and-restore mutations during a stage via per-stage stat snapshots", async () => {
+    const repo = makeTempGitRepo();
+    try {
+      const target = join(repo.dir, "src/index.ts");
+      const original = "export const x = 7;\n";
+      writeFileSync(target, original);
+      const ran = [];
+      const res = await runVerifyCheck({
+        repoRoot: repo.dir,
+        runStage: async (stage) => {
+          ran.push(stage.name);
+          if (stage.name === "verify") {
+            // Mutate to B then restore to A mid-stage; bytes match pre-run but mtime/ctime changed!
+            await new Promise((r) => setTimeout(r, 15));
+            writeFileSync(target, "export const x = 999;\n");
+            writeFileSync(target, original);
+            return { status: 0, output: "  10 passed (2s)\n" };
+          }
+          return 0;
+        },
+      });
+      expect(res.ok).toBe(false);
+      expect(res.failedStage).toBe("fingerprint-drift");
+      // Must abort right after `verify` without running `check:bundle` or `check:gate`
+      expect(ran).toEqual(["harness-doctor", "verify"]);
+      expect(existsSync(join(repo.dir, STAMP_REL))).toBe(false);
     } finally {
       repo.cleanup();
     }
@@ -262,6 +335,7 @@ describe("runVerifyCheck", () => {
         runStage: (stage) => {
           if (stage.name === "verify") {
             writeFileSync(join(repo.dir, "src/index.ts"), "export const x = 5;\n");
+            return { status: 0, output: "  10 passed (2s)\n" };
           }
           return 0;
         },

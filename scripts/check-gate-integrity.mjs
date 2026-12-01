@@ -150,6 +150,43 @@ export function parsePlaywrightCiRetries(src) {
 const SKIP_MARKER_RE =
   /(?:\b(?:it|test|describe)\.(?:skip|only|todo)\b)|(?:\b(?:xit|xdescribe|xtest)\b)/g;
 const ALLOW_SKIP_COMMENT_RE = /\/\/\s*verify:\s*allow-skip\s*-\s*(.+?)\s*$/i;
+const REGEX_PREV_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "await",
+  "yield",
+  "else",
+  "do",
+]);
+
+function canStartRegexLiteral(codeSoFar) {
+  const trimmed = codeSoFar.trimEnd();
+  if (!trimmed) return true;
+  const last = trimmed[trimmed.length - 1];
+  if ("([{,;:&=|!+-*%<>?^~".includes(last)) {
+    if (
+      (last === "+" || last === "-") &&
+      trimmed.length >= 2 &&
+      trimmed[trimmed.length - 2] === last
+    ) {
+      return false;
+    }
+    return true;
+  }
+  const wordMatch = trimmed.match(/([A-Za-z_$][\w$]*)$/);
+  if (wordMatch) {
+    return REGEX_PREV_KEYWORDS.has(wordMatch[1]);
+  }
+  return false;
+}
 
 /** Count of `.skip`/`.only`/`.todo` and `xit`/`xdescribe` test-disabling markers. */
 export function countSkipMarkers(src) {
@@ -158,9 +195,9 @@ export function countSkipMarkers(src) {
 }
 
 /**
- * Quote/comment-aware line scanner for `.skip`/`.only`/`.todo`/`xit`/`xdescribe`/`xtest`.
- * Ignores markers inside comments and string literals, treats `.only` as never-allowable,
- * and honors `// verify: allow-skip - <reason>` on the same or immediately preceding line.
+ * Quote/comment/regex-aware line scanner for `.skip`/`.only`/`.todo`/`xit`/`xdescribe`/`xtest`.
+ * Ignores markers inside comments, string literals, and regex literals, treats `.only` as
+ * never-allowable, and honors `// verify: allow-skip - <reason>` on the same or preceding line.
  */
 export function scanSkipMarkersDetailed(src) {
   if (!src) return { onlyCount: 0, unannotatedSkipCount: 0, annotatedSkipCount: 0 };
@@ -206,6 +243,32 @@ export function scanSkipMarkersDetailed(src) {
       if (ch === "/" && next === "/") {
         lineComment = rawLine.slice(i);
         break;
+      }
+      if (ch === "/" && canStartRegexLiteral(code)) {
+        let j = i + 1;
+        let inCharClass = false;
+        let closed = false;
+        while (j < rawLine.length) {
+          const rch = rawLine[j];
+          if (rch === "\\") {
+            j += 2;
+            continue;
+          }
+          if (rch === "[") inCharClass = true;
+          else if (rch === "]") inCharClass = false;
+          else if (rch === "/" && !inCharClass) {
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) {
+          j += 1;
+          while (j < rawLine.length && /[a-z]/i.test(rawLine[j])) j += 1;
+          code += " ";
+          i = j - 1;
+          continue;
+        }
       }
       if (ch === "'") {
         inSingle = true;
@@ -354,7 +417,36 @@ const CORE_BUMP_BRANCH_RE = /^chore\/bump-dikw-core-\d+\.\d+\.\d+$/;
 const NON_OVERRIDABLE_CODES = new Set([
   "missing-verified-by-trailer",
   "stale-or-forged-verified-by-trailer",
+  "unverifiable-verified-by-trailer",
 ]);
+
+const BINARY_EXT_RE =
+  /\.(?:png|jpe?g|gif|ico|webp|bmp|tiff?|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|tar|bz2|xz|7z|wasm|mp3|mp4|webm|ogg|wav|avi|mov|bin|exe|dll|so|dylib)$/i;
+
+function isBinaryBuffer(buf, relPath = "") {
+  if (relPath && BINARY_EXT_RE.test(relPath)) return true;
+  const sampleLen = Math.min(buf.length, 8000);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Normalize CRLF -> LF on non-binary text blobs to match Git's `* text=auto eol=lf`
+ * staging normalization on Windows while keeping already-LF and binary files bit-for-bit identical.
+ */
+export function normalizeBlobForFingerprint(buf, relPath = "") {
+  if (!buf || buf.length === 0 || isBinaryBuffer(buf, relPath)) return buf;
+  if (!buf.includes(0x0d)) return buf;
+  const out = Buffer.allocUnsafe(buf.length);
+  let w = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue;
+    out[w++] = buf[i];
+  }
+  return w === buf.length ? buf : out.subarray(0, w);
+}
 
 function isInternalVerifyPath(rel) {
   const norm = String(rel || "")
@@ -489,7 +581,8 @@ export function computeCommitFp12(repoRoot, commitSha) {
       const buf = blobs.get(newOid);
       if (!buf) return null;
       const tag = newMode === "100755" ? "EXEC:" : "FILE:";
-      digests[rel] = tag + createHash("sha256").update(buf).digest("hex");
+      digests[rel] =
+        tag + createHash("sha256").update(normalizeBlobForFingerprint(buf, rel)).digest("hex");
     } else {
       digests[rel] = "DELETED";
     }
@@ -592,20 +685,38 @@ export function evaluateCommitTrailers(input) {
         file: sha.slice(0, 12) || "commit",
         detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) missing valid \`Verified-by: ...,fp:<12hex>\` or \`Verified-by: none - <reason>\` trailer`,
       });
-    } else if (
-      !hasNoneTrailer &&
-      typeof commit.expectedFp12 === "string" &&
-      /^[0-9a-f]{12}$/i.test(commit.expectedFp12)
-    ) {
-      const expectedLower = commit.expectedFp12.toLowerCase();
-      const fpMatched = fpMatches.some((m) => m[1].toLowerCase() === expectedLower);
-      if (!fpMatched) {
-        const cited = fpMatches.map((m) => m[1]).join(", ");
+    } else if (!hasNoneTrailer) {
+      if (commit.isMerge === true) {
         violations.push({
-          code: "stale-or-forged-verified-by-trailer",
+          code: "unverifiable-verified-by-trailer",
           file: sha.slice(0, 12) || "commit",
-          detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) \`Verified-by\` fingerprint (${cited}) does not match reconstructed commit tree fp:${commit.expectedFp12}`,
+          detail: `merge commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) cannot be verified with \`fp:<12hex>\`; use an explicit \`Verified-by: none - <reason>\` merge receipt`,
         });
+      } else if (commit.expectedFp12 === null) {
+        violations.push({
+          code: "unverifiable-verified-by-trailer",
+          file: sha.slice(0, 12) || "commit",
+          detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) tree fingerprint could not be reconstructed from Git history`,
+        });
+      } else if (typeof commit.expectedFp12 === "string") {
+        if (!/^[0-9a-f]{12}$/i.test(commit.expectedFp12)) {
+          violations.push({
+            code: "unverifiable-verified-by-trailer",
+            file: sha.slice(0, 12) || "commit",
+            detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) has malformed expected fingerprint ${JSON.stringify(commit.expectedFp12)}`,
+          });
+        } else {
+          const expectedLower = commit.expectedFp12.toLowerCase();
+          const fpMatched = fpMatches.some((m) => m[1].toLowerCase() === expectedLower);
+          if (!fpMatched) {
+            const cited = fpMatches.map((m) => m[1]).join(", ");
+            violations.push({
+              code: "stale-or-forged-verified-by-trailer",
+              file: sha.slice(0, 12) || "commit",
+              detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) \`Verified-by\` fingerprint (${cited}) does not match reconstructed commit tree fp:${commit.expectedFp12}`,
+            });
+          }
+        }
       }
     }
   }
@@ -802,10 +913,12 @@ export function evaluateGate(input) {
       continue;
     }
     const baseScan = scanSkipMarkersDetailed(t.base);
+    const baseTotalSkips = baseScan.unannotatedSkipCount + baseScan.annotatedSkipCount;
+    const headTotalSkips = headScan.unannotatedSkipCount + headScan.annotatedSkipCount;
     if (
       headScan.onlyCount > baseScan.onlyCount ||
       headScan.unannotatedSkipCount > baseScan.unannotatedSkipCount ||
-      headScan.annotatedSkipCount > baseScan.annotatedSkipCount
+      headTotalSkips > baseTotalSkips
     ) {
       violations.push({
         code: "test-skip-added",
@@ -1268,18 +1381,9 @@ function readWorktreeFile(repoRoot, relPath) {
   }
 }
 
-function resolveTrailerTip(baseRef) {
+function resolveTrailerTip() {
   const prHeadSha = (process.env.PR_HEAD_SHA || "").trim();
   if (prHeadSha) return prHeadSha;
-  try {
-    const parents = git(["rev-list", "--parents", "-n", "1", "HEAD"]).trim().split(/\s+/);
-    if (parents.length === 3) {
-      const baseCommit = git(["rev-parse", "--verify", `${baseRef}^{commit}`]).trim();
-      if (parents[1] === baseCommit) return parents[2];
-    }
-  } catch {
-    // fall back to HEAD
-  }
   return "HEAD";
 }
 
@@ -1510,16 +1614,27 @@ function main() {
   if (checkTrailers) {
     const trailerRoot =
       repoRoot || realpathSync.native(git(["rev-parse", "--show-toplevel"]).trim());
-    const trailerTip = resolveTrailerTip(baseRef);
+    const trailerTip = resolveTrailerTip();
     const revList = git(["rev-list", `${mergeBase}..${trailerTip}`]).trim();
     const shas = revList ? revList.split(/\r?\n/).filter(Boolean) : [];
-    const commits = shas.map((sha) => ({
-      sha,
-      message: git(["log", "-1", "--format=%B", sha]),
-      authorName: git(["log", "-1", "--format=%an", sha]).trim(),
-      authorEmail: git(["log", "-1", "--format=%ae", sha]).trim(),
-      expectedFp12: computeCommitFp12(trailerRoot, sha),
-    }));
+    const commits = shas.map((sha) => {
+      let isMerge;
+      try {
+        const parentLine = git(["rev-list", "--parents", "-n", "1", sha]).trim();
+        const parts = parentLine ? parentLine.split(/\s+/) : [];
+        isMerge = parts.length > 2;
+      } catch {
+        isMerge = false;
+      }
+      return {
+        sha,
+        message: git(["log", "-1", "--format=%B", sha]),
+        authorName: git(["log", "-1", "--format=%an", sha]).trim(),
+        authorEmail: git(["log", "-1", "--format=%ae", sha]).trim(),
+        isMerge,
+        expectedFp12: isMerge ? null : computeCommitFp12(trailerRoot, sha),
+      };
+    });
     const changedPaths = [...new Set(changes.flatMap(({ source, path }) => [source, path]))];
     commitTrailers = {
       commits,
@@ -1560,13 +1675,15 @@ function main() {
   }
 
   const nonOverridable = result.violations.filter((v) => NON_OVERRIDABLE_CODES.has(v.code));
+  const overridable = result.violations.filter((v) => !NON_OVERRIDABLE_CODES.has(v.code));
   console.error("✖ Gate integrity FAILED — the verification itself was weakened:");
   console.error(lines.join("\n"));
-  if (nonOverridable.length > 0 && hasOverrideLabel) {
+  if (nonOverridable.length > 0) {
     console.error(
-      "\nNote: missing or stale/forged `Verified-by:` commit trailers CANNOT be overridden by the `gate-change` label.",
+      "\nNote: missing, stale/forged, or unverifiable `Verified-by:` commit trailers CANNOT be overridden by the `gate-change` label.",
     );
-  } else {
+  }
+  if (overridable.length > 0 && !hasOverrideLabel) {
     console.error(
       "\nFix the code so the existing checks pass, instead of weakening them. If the change is a" +
         "\ndeliberate, reviewed decision, a maintainer can add the `gate-change` label to the PR.",

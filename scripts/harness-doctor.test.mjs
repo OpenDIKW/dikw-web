@@ -30,13 +30,21 @@ const gitRepositoryVariables = new Set([
 const hookWorkspaceVariables = new Set(["CLAUDE_PROJECT_DIR", "CODEX_PROJECT_DIR"]);
 function createWorktree(temp) {
   const repo = join(temp, "work tree");
-  const childEnv = Object.fromEntries(
+  const baseChildEnv = Object.fromEntries(
     Object.entries(process.env).filter(
       ([name]) =>
         !gitRepositoryVariables.has(name.toUpperCase()) &&
         !hookWorkspaceVariables.has(name.toUpperCase()),
     ),
   );
+  const cfgCount = Number(baseChildEnv.GIT_CONFIG_COUNT ?? 0);
+  const safeCfgCount = Number.isSafeInteger(cfgCount) && cfgCount >= 0 ? cfgCount : 0;
+  const childEnv = {
+    ...baseChildEnv,
+    [`GIT_CONFIG_KEY_${safeCfgCount}`]: "commit.gpgsign",
+    [`GIT_CONFIG_VALUE_${safeCfgCount}`]: "false",
+    GIT_CONFIG_COUNT: String(safeCfgCount + 1),
+  };
   function exec(command, args = []) {
     return execFileSync(command, args, { cwd: repo, env: childEnv });
   }
@@ -340,7 +348,8 @@ describe("in a fresh worktree", () => {
     expect(JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"))).toEqual(codex);
     expect(JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"))).toEqual(agy);
 
-    // Unrelated custom git alias hooks must NOT be treated as managed legacy aliases.
+    // Unrelated custom git alias hooks and custom node -e commands mentioning harness-doctor
+    // must NOT be treated as managed hooks.
     const customCodex = structuredClone(codex);
     customCodex.hooks.SessionStart[0].hooks[0].command = 'git -c "alias.custom=!echo hi" custom';
     const customRaw = JSON.stringify(customCodex);
@@ -349,6 +358,16 @@ describe("in a fresh worktree", () => {
     expect(customSync.status).toBe(1);
     expect(customSync.stdout).toContain("unregistered command");
     expect(readFileSync(join(repo, ".codex/hooks.json"), "utf8")).toBe(customRaw);
+
+    const customNodeCodex = structuredClone(codex);
+    customNodeCodex.hooks.SessionStart[0].hooks[0].command =
+      "node -e \"console.log('custom harness-doctor audit')\"";
+    const customNodeRaw = JSON.stringify(customNodeCodex);
+    writeFileSync(join(repo, ".codex/hooks.json"), customNodeRaw);
+    const customNodeSync = run(["sync"]);
+    expect(customNodeSync.status).toBe(1);
+    expect(customNodeSync.stdout).toContain("unregistered command");
+    expect(readFileSync(join(repo, ".codex/hooks.json"), "utf8")).toBe(customNodeRaw);
   });
 
   it("anchors generated hook commands only to trusted roots and ignores untrusted siblings", () => {
@@ -501,6 +520,163 @@ describe("in a fresh worktree", () => {
     });
     expect(agyStop.status).toBe(0);
     expect(JSON.parse(agyStop.stdout).decision).toBe("allow");
+  });
+
+  it("handles malformed manifest, linked worktrees, crashing verify-hook, and missing verify-hook cleanly", () => {
+    for (const script of ["scripts/verify-hook.mjs", "scripts/check-gate-integrity.mjs"]) {
+      cpSync(join(source, script), join(repo, script));
+    }
+    exec("git", ["config", "user.email", "test@example.com"]);
+    exec("git", ["config", "user.name", "Test"]);
+    exec("git", ["add", "."]);
+    exec("git", ["commit", "-q", "-m", "init"]);
+
+    const claude = JSON.parse(readFileSync(join(repo, ".claude/settings.json"), "utf8"));
+    const codex = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
+    const agy = JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"));
+
+    const runShellHook = (cmd, input, extraEnv = {}, cwd = repo) =>
+      spawnSync(cmd, {
+        cwd,
+        env: { ...childEnv, ...extraEnv },
+        encoding: "utf8",
+        input: JSON.stringify(input),
+        shell: true,
+      });
+
+    // (a) Linked worktree with malformed `.harness/manifest.json` MUST stay bound to the linked worktree
+    // (never fall back to main checkout) and still invoke verify-hook.mjs!
+    const linked = join(temp, "linked-wt");
+    exec("git", ["worktree", "add", "-q", "-b", "wt-branch", linked]);
+    writeFileSync(join(linked, ".harness/manifest.json"), "{ broken json");
+    const wtSessionStart = runShellHook(
+      codex.hooks.SessionStart[0].hooks[0].command,
+      { session_id: "s-wt" },
+      {},
+      linked,
+    );
+    expect(wtSessionStart.status).toBe(0);
+    expect(JSON.parse(wtSessionStart.stdout).hookSpecificOutput.additionalContext).toContain(
+      "harness-doctor: FAIL",
+    );
+    expect(existsSync(join(linked, ".verify/sessions"))).toBe(true);
+    expect(existsSync(join(repo, ".verify/sessions"))).toBe(false);
+
+    const wtPretool = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      {
+        session_id: "s-wt",
+        tool_name: "Bash",
+        tool_input: { command: "gh pr edit 1 --add-label gate-change" },
+      },
+      {},
+      linked,
+    );
+    expect(wtPretool.status).toBe(0);
+    expect(JSON.parse(wtPretool.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+
+    // (b) Crashing/syntax-broken `scripts/verify-hook.mjs` blocks PreToolUse across all 3 clients
+    // and emits a bounded 3-try recovery decision on Stop before failing open on attempt 4.
+    writeFileSync(join(linked, "scripts/verify-hook.mjs"), "throw new Error('broken verifier');\n");
+    const clCrash = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-crash", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(clCrash.status).toBe(2);
+    expect(clCrash.stderr).toContain("verify-hook.mjs failed to run");
+
+    const cxCrash = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-crash", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(cxCrash.status).toBe(0);
+    expect(JSON.parse(cxCrash.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+
+    const agyCrash = runShellHook(
+      agy["verify-before-commit"].PreToolUse[0].hooks[0].command,
+      {
+        conversationId: "s-crash",
+        toolCall: { name: "run_command", args: { CommandLine: "echo hi" } },
+      },
+      {},
+      linked,
+    );
+    expect(agyCrash.status).toBe(0);
+    expect(JSON.parse(agyCrash.stdout).decision).toBe("deny");
+
+    // Stop bounded 3-try counter on Antigravity (continue x3, then allow on 4th)
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const res = runShellHook(
+        agy["verify-before-stop"].Stop[0].command,
+        { conversationId: "s-crash", continuationActive: true },
+        {},
+        linked,
+      );
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim());
+      expect(parsed.decision).toBe("continue");
+      expect(parsed.reason).toContain(`attempt ${attempt}/3`);
+    }
+    const agyFourth = runShellHook(
+      agy["verify-before-stop"].Stop[0].command,
+      { conversationId: "s-crash", continuationActive: true },
+      {},
+      linked,
+    );
+    expect(agyFourth.status).toBe(0);
+    expect(JSON.parse(agyFourth.stdout.trim()).decision).toBe("allow");
+
+    // Stop bounded 3-try counter on Claude (reset by stop_hook_active: false -> block x3, then allow on 4th)
+    const clFirst = runShellHook(
+      claude.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-crash", stop_hook_active: false },
+      {},
+      linked,
+    );
+    expect(JSON.parse(clFirst.stdout.trim()).decision).toBe("block");
+    for (let attempt = 2; attempt <= 3; attempt += 1) {
+      const res = runShellHook(
+        claude.hooks.Stop[0].hooks[0].command,
+        { session_id: "s-crash", stop_hook_active: true },
+        {},
+        linked,
+      );
+      expect(JSON.parse(res.stdout.trim()).decision).toBe("block");
+    }
+    const clFourth = runShellHook(
+      claude.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-crash", stop_hook_active: true },
+      {},
+      linked,
+    );
+    expect(clFourth.status).toBe(0);
+    expect(clFourth.stdout.trim()).toBe("");
+
+    // (c) Missing `scripts/verify-hook.mjs` (e.g. checked out to an older commit) fails open cleanly!
+    rmSync(join(linked, "scripts/verify-hook.mjs"));
+    writeFileSync(
+      join(linked, ".harness/manifest.json"),
+      readFileSync(join(repo, ".harness/manifest.json")),
+    );
+    const clOld = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-old", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(clOld.status).toBe(0);
+    const agyOldStop = runShellHook(
+      agy["verify-before-stop"].Stop[0].command,
+      { conversationId: "s-old" },
+      {},
+      linked,
+    );
+    expect(agyOldStop.status).toBe(0);
+    expect(JSON.parse(agyOldStop.stdout.trim()).decision).toBe("allow");
   });
 
   it("keeps .harness/verify/checks.json UI and Core patterns in 1:1 parity with verify-hook.mjs", () => {

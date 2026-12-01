@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { countAssertions } from "./check-gate-integrity.mjs";
+import { countAssertions, normalizeBlobForFingerprint } from "./check-gate-integrity.mjs";
 
 export const VERIFY_DIR_REL = ".verify";
 export const STAMP_REL = ".verify/.verify-stamp.json";
@@ -1285,6 +1285,7 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   let useNull = false;
   let isHelp = false;
   let hasAll = false;
+  let hasAmend = false;
   let hasInclude = false;
   let hasPatch = false;
   let hasInteractive = false;
@@ -1355,6 +1356,16 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
     }
     if (tok === "--no-all") {
       hasAll = false;
+      idx += 1;
+      continue;
+    }
+    if (tok === "--amend") {
+      hasAmend = true;
+      idx += 1;
+      continue;
+    }
+    if (tok === "--no-amend") {
+      hasAmend = false;
       idx += 1;
       continue;
     }
@@ -1467,6 +1478,7 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   return {
     readOnly: isHelp || isPreview,
     commitAllFlag,
+    amend: hasAmend,
     pathspecs: confirmedPathspecs,
     ambiguousSelection,
   };
@@ -1550,6 +1562,7 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false, 
         {
           targetDir: baseDir,
           commitAllFlag: false,
+          amend: /(?:^|\s)--amend(?=\s|$)/.test(command),
           pathspecs: [],
           ambiguousSelection: false,
           precededByMutator: false,
@@ -1632,6 +1645,7 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false, 
         invocations.push({
           targetDir: resolvedTarget,
           commitAllFlag: parsed.commitAllFlag,
+          amend: parsed.amend,
           pathspecs: parsed.pathspecs,
           ambiguousSelection: parsed.ambiguousSelection,
           precededByMutator: sawMutator,
@@ -2303,7 +2317,8 @@ export function computeTreeDigests(repoRoot) {
       const executable =
         process.platform === "win32" ? execIndexPaths.has(rel) : Boolean(st.mode & 0o111);
       const tag = executable ? "EXEC:" : "FILE:";
-      const hash = createHash("sha256").update(readFileSync(target)).digest("hex");
+      const normalized = normalizeBlobForFingerprint(readFileSync(target), rel);
+      const hash = createHash("sha256").update(normalized).digest("hex");
       digests[rel] = tag + hash;
     } else {
       digests[rel] = "DELETED";
@@ -2430,7 +2445,8 @@ export function computeCommitFp12(repoRoot, commitSha) {
       const buf = blobs.get(newOid);
       if (!buf) return null;
       const tag = newMode === "100755" ? "EXEC:" : "FILE:";
-      digests[rel] = tag + createHash("sha256").update(buf).digest("hex");
+      digests[rel] =
+        tag + createHash("sha256").update(normalizeBlobForFingerprint(buf, rel)).digest("hex");
     } else {
       digests[rel] = "DELETED";
     }
@@ -2439,6 +2455,14 @@ export function computeCommitFp12(repoRoot, commitSha) {
 }
 
 function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
+  if (inv.amend) {
+    return {
+      ok: false,
+      reason:
+        "`git commit --amend` replaces HEAD (changing its parent to HEAD^), so a HEAD-based verification " +
+        "fingerprint will not match the resulting commit; create a new commit instead (or pass an explicit `Verified-by: none - <reason>` trailer)",
+    };
+  }
   if (inv.ambiguousSelection) {
     return {
       ok: false,
@@ -3531,20 +3555,73 @@ function classifyTouchedRuntimeLayers(changedPaths) {
     if (!p) continue;
     if (RUNTIME_CORE_PATTERNS.some((pat) => matchesGlob(p, pat))) {
       layers.add("core");
-      continue;
     }
     if (TEST_FILE_RE.test(p) || NON_RUNTIME_LAYER_PATTERNS.some((pat) => matchesGlob(p, pat))) {
       continue;
     }
     if (RUNTIME_UI_PATTERNS.some((pat) => matchesGlob(p, pat))) {
       layers.add("ui");
-      continue;
     }
     if (RUNTIME_SERVER_PATTERNS.some((pat) => matchesGlob(p, pat))) {
       layers.add("server");
     }
   }
   return layers;
+}
+
+const LIGHT_THEME_WORD_RE = /(?:^|[^a-z0-9])light(?:[^a-z0-9]|$)/i;
+const DARK_THEME_WORD_RE = /(?:^|[^a-z0-9])dark(?:[^a-z0-9]|$)/i;
+
+function hasDistinctLightAndDarkImageProofs(e2eRaw, imageProofs) {
+  if (imageProofs.length < 2) return false;
+  const validSet = new Set(imageProofs);
+  const lightImages = new Set();
+  const darkImages = new Set();
+
+  for (const line of String(e2eRaw || "").split(/\r?\n/)) {
+    const cands = extractE2eProofCandidates(line);
+    const lineImages = [];
+    for (const raw of cands) {
+      const norm = posix.normalize(raw.replaceAll("\\", "/"));
+      if (validSet.has(norm) && !lineImages.includes(norm)) {
+        lineImages.push(norm);
+      }
+    }
+    if (lineImages.length === 0) continue;
+
+    // Mask out proof path substrings so one path's filename doesn't taint another path's description.
+    let lineText = line;
+    for (const raw of cands) {
+      lineText = lineText.replaceAll(raw, " ");
+    }
+    const lineHasLight = LIGHT_THEME_WORD_RE.test(lineText);
+    const lineHasDark = DARK_THEME_WORD_RE.test(lineText);
+
+    for (const img of lineImages) {
+      const name = basename(img);
+      const nameLight = LIGHT_THEME_WORD_RE.test(name);
+      const nameDark = DARK_THEME_WORD_RE.test(name);
+      if (nameLight && !nameDark) {
+        lightImages.add(img);
+      } else if (nameDark && !nameLight) {
+        darkImages.add(img);
+      } else if (lineHasLight && !lineHasDark) {
+        lightImages.add(img);
+      } else if (lineHasDark && !lineHasLight) {
+        darkImages.add(img);
+      } else if (lineHasLight && lineHasDark && lineImages.length >= 2) {
+        lightImages.add(img);
+        darkImages.add(img);
+      }
+    }
+  }
+
+  for (const l of lightImages) {
+    for (const d of darkImages) {
+      if (l !== d) return true;
+    }
+  }
+  return false;
 }
 
 function isGateOverridableTestViolation(v) {
@@ -3570,6 +3647,31 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     text = readFileSync(evPath, "utf8");
   } catch (err) {
     return { ok: false, reason: `unreadable .verify/evidence.md: ${err.message}`, meta: {} };
+  }
+
+  // Reject malformed `.harness/manifest.json` so corrupting the manifest cannot bypass verification.
+  const manifestPath = join(repoRoot, ".harness", "manifest.json");
+  const manifestSt = safeLstat(manifestPath);
+  if (manifestSt) {
+    if (manifestSt.isSymbolicLink() || !manifestSt.isFile()) {
+      return {
+        ok: false,
+        reason: "invalid .harness/manifest.json (must be a regular file)",
+        meta: {},
+      };
+    }
+    try {
+      const parsedManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      if (!parsedManifest || typeof parsedManifest !== "object" || Array.isArray(parsedManifest)) {
+        return {
+          ok: false,
+          reason: "invalid .harness/manifest.json (top-level must be a JSON object)",
+          meta: {},
+        };
+      }
+    } catch {
+      return { ok: false, reason: "invalid .harness/manifest.json (malformed JSON)", meta: {} };
+    }
   }
 
   const fields = parseEvidenceFields(text);
@@ -3790,12 +3892,12 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
   const touchedLayers = classifyTouchedRuntimeLayers(report.changedPaths);
   if (touchedLayers.has("ui")) {
     const imageProofs = uniqueProofs.filter((p) => IMAGE_PROOF_EXT_RE.test(p));
-    if (imageProofs.length < 2) {
+    if (!hasDistinctLightAndDarkImageProofs(e2eRaw, imageProofs)) {
       return {
         ok: false,
         reason:
-          `.verify/evidence.md E2E must cite at least 2 distinct screenshot proof images (.png/.jpg/.jpeg/.webp, light + dark themes) ` +
-          `under .verify/proof/${report.fp12}/ for UI runtime changes`,
+          `.verify/evidence.md E2E must cite at least 2 distinct screenshot proof images (.png/.jpg/.jpeg/.webp) ` +
+          `explicitly covering both light and dark themes under .verify/proof/${report.fp12}/ for UI runtime changes`,
         meta: {},
       };
     }
@@ -4956,24 +5058,17 @@ function classifyStopFailureSignature(reasons) {
 function isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess) {
   if (!sess.has_baseline) return true;
   if (headSha === sess.baseline_head_sha) return true;
-  if (!sess.ran_shell_mutator && sess.touched_paths.length === 0) return true;
+  if (
+    !sess.ran_shell_mutator &&
+    sess.touched_paths.length === 0 &&
+    !sess.last_approved_precommit_head
+  ) {
+    return true;
+  }
   if (headSha === "UNBORN") return true;
 
-  if (sess.last_approved_precommit_head) {
-    try {
-      const parentLine = gitText(targetRoot, ["rev-list", "--parents", "-n", "1", headSha]).trim();
-      const parts = parentLine ? parentLine.split(/\s+/) : [];
-      if (parts.length === 1 && sess.last_approved_precommit_head === "UNBORN") {
-        return true;
-      }
-      if (parts.slice(1).includes(sess.last_approved_precommit_head)) {
-        return true;
-      }
-    } catch {
-      // fall through to trailer check
-    }
-  }
-
+  // Always verify the resulting HEAD commit directly (never trust parent-SHA-only
+  // approval if an earlier approved commit aborted and an unverified commit landed).
   try {
     const msg = gitText(targetRoot, ["log", "-1", "--format=%B", headSha]);
     const trailers = parseTrailersViaGit(targetRoot, msg, []);
@@ -5049,7 +5144,6 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
       for (const p of other.touched_paths) otherTouched.add(p);
     }
     for (const p of sess.touched_paths) otherTouched.delete(p);
-    const anyOtherShellMutator = accountableOthers.some((o) => o.ran_shell_mutator);
 
     const isReadonlyVerifiedClient =
       sess.touched_paths.length === 0 &&
@@ -5059,23 +5153,13 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
     if (sess.has_baseline) {
       // Compare only currently dirty/deleted files against baseline_digests so
       // reverting a pre-existing dirty file back to HEAD is NOT treated as an unverified edit.
-      // Even for claude/antigravity, unhooked MCP tools can edit files without firing
-      // Edit/Write PreToolUse, so always diff against baseline_digests when present.
+      // Exclude only changes with explicit path-level attribution to another session so a peer
+      // shell mutator flag can never clear unowned/unhooked edits.
       const rawDelta = new Set();
       for (const p of Object.keys(currentDigests)) {
         if (currentDigests[p] !== sess.baseline_digests[p]) rawDelta.add(p);
       }
-      const rem = new Set([...rawDelta].filter((p) => !otherTouched.has(p)));
-      if (
-        rem.size > 0 &&
-        sess.touched_paths.length === 0 &&
-        !sess.ran_shell_mutator &&
-        anyOtherShellMutator
-      ) {
-        effectiveDelta = new Set();
-      } else {
-        effectiveDelta = rem;
-      }
+      effectiveDelta = new Set([...rawDelta].filter((p) => !otherTouched.has(p)));
     } else if (isReadonlyVerifiedClient) {
       effectiveDelta = new Set();
     } else if (sess.ran_shell_mutator || !VERIFIED_EDIT_HOOK_CLIENTS.has(client)) {
@@ -5085,65 +5169,96 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
     }
 
     if (effectiveDelta.size === 0) {
-      refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-      return { blocked: false, reason: "" };
-    }
-
-    // New user turn resets stop_blocks counters.
-    if (payload[contKey] === false) {
-      sess.stop_blocks = 0;
-      sess.total_stop_blocks = 0;
-      sess.last_stop_signature = "";
-    }
-
-    let stampRes = verifyStamp(targetRoot, { snapshot });
-    const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
-    if (stampRes.ok && evRes.ok) {
-      const post = computeTreeDigests(targetRoot);
-      const postFp = fingerprintFromDigests(post.headSha, post.digests);
-      if (post.headSha === headSha && postFp === currentFp) {
+      if (isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess)) {
         refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-        appendGateLog(targetRoot, {
-          timestamp: utcNowIso(),
-          event: "stop-pass",
-          mode: effectiveMode,
-          session_id: sessionId,
-          client,
-        });
         return { blocked: false, reason: "" };
       }
-      stampRes = {
-        ok: false,
-        reason: "working tree changed during Stop verification; re-run dikw-web-verify",
-        stamp: null,
-      };
-    }
-
-    const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
-    if (blockedRes.ok) {
-      const post = computeTreeDigests(targetRoot);
-      const postFp = fingerprintFromDigests(post.headSha, post.digests);
-      if (post.headSha === headSha && postFp === currentFp) {
+      if (payload[contKey] === false) {
         sess.stop_blocks = 0;
-        saveSession(targetRoot, sess);
-        appendGateLog(targetRoot, {
-          timestamp: utcNowIso(),
-          event: "stop-blocked-escalation",
-          mode: effectiveMode,
-          session_id: sessionId,
-          client,
-        });
-        return { blocked: false, reason: "" };
+        sess.total_stop_blocks = 0;
+        sess.last_stop_signature = "";
       }
-      stampRes = {
-        ok: false,
-        reason: "working tree changed during Stop escalation check",
-        stamp: null,
-      };
-    }
+      const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
+      if (blockedRes.ok) {
+        const post = computeTreeDigests(targetRoot);
+        const postFp = fingerprintFromDigests(post.headSha, post.digests);
+        if (post.headSha === headSha && postFp === currentFp) {
+          sess.stop_blocks = 0;
+          saveSession(targetRoot, sess);
+          appendGateLog(targetRoot, {
+            timestamp: utcNowIso(),
+            event: "stop-blocked-escalation",
+            mode: effectiveMode,
+            session_id: sessionId,
+            client,
+          });
+          return { blocked: false, reason: "" };
+        }
+      }
+      const baseShort = sess.baseline_head_sha ? sess.baseline_head_sha.slice(0, 12) : "UNBORN";
+      const headShort = headSha.slice(0, 12);
+      effectiveDelta = new Set([`HEAD:${headShort}`]);
+      reasons = [
+        `HEAD advanced from ${baseShort} to ${headShort} with an unverified commit ` +
+          "(missing approved pre-commit verification or matching Verified-by fp trailer)",
+      ];
+    } else {
+      // New user turn resets stop_blocks counters.
+      if (payload[contKey] === false) {
+        sess.stop_blocks = 0;
+        sess.total_stop_blocks = 0;
+        sess.last_stop_signature = "";
+      }
 
-    if (!stampRes.ok) reasons.push(stampRes.reason);
-    if (!evRes.ok && evRes.reason !== stampRes.reason) reasons.push(evRes.reason);
+      let stampRes = verifyStamp(targetRoot, { snapshot });
+      const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
+      if (stampRes.ok && evRes.ok) {
+        const post = computeTreeDigests(targetRoot);
+        const postFp = fingerprintFromDigests(post.headSha, post.digests);
+        if (post.headSha === headSha && postFp === currentFp) {
+          refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
+          appendGateLog(targetRoot, {
+            timestamp: utcNowIso(),
+            event: "stop-pass",
+            mode: effectiveMode,
+            session_id: sessionId,
+            client,
+          });
+          return { blocked: false, reason: "" };
+        }
+        stampRes = {
+          ok: false,
+          reason: "working tree changed during Stop verification; re-run dikw-web-verify",
+          stamp: null,
+        };
+      }
+
+      const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
+      if (blockedRes.ok) {
+        const post = computeTreeDigests(targetRoot);
+        const postFp = fingerprintFromDigests(post.headSha, post.digests);
+        if (post.headSha === headSha && postFp === currentFp) {
+          sess.stop_blocks = 0;
+          saveSession(targetRoot, sess);
+          appendGateLog(targetRoot, {
+            timestamp: utcNowIso(),
+            event: "stop-blocked-escalation",
+            mode: effectiveMode,
+            session_id: sessionId,
+            client,
+          });
+          return { blocked: false, reason: "" };
+        }
+        stampRes = {
+          ok: false,
+          reason: "working tree changed during Stop escalation check",
+          stamp: null,
+        };
+      }
+
+      if (!stampRes.ok) reasons.push(stampRes.reason);
+      if (!evRes.ok && evRes.reason !== stampRes.reason) reasons.push(evRes.reason);
+    }
   }
 
   const deltaSorted = [...effectiveDelta].sort();

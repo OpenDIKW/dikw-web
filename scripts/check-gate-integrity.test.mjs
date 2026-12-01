@@ -6,6 +6,7 @@ import {
   evaluateCommitTrailers,
   evaluateGate,
   isMachineryPath,
+  normalizeBlobForFingerprint,
   pairUnstagedTestMoves,
   parseBundleBudgets,
   parseCommitTrailers,
@@ -425,13 +426,15 @@ describe("evaluateGate", () => {
   });
 
   it("flags unannotated skip markers in a brand-new test file and honors // verify: allow-skip", () => {
+    const itSkip = "it." + "skip";
+    const xIt = "x" + "it";
     const unannotated = evaluateGate({
       ...clean,
       modifiedTests: [
         {
           path: "scripts/gate.test.mjs",
           base: null,
-          head: `it.skip("x", () => {}); xit("y", () => {});`,
+          head: `${itSkip}("x", () => {}); ${xIt}("y", () => {});`,
         },
       ],
     });
@@ -444,7 +447,7 @@ describe("evaluateGate", () => {
         {
           path: "scripts/gate.test.mjs",
           base: null,
-          head: `it.skip("x", () => {}); // verify: allow-skip - requires external service\n`,
+          head: `${itSkip}("x", () => {}); // verify: allow-skip - requires external service\n`,
         },
       ],
     });
@@ -474,6 +477,7 @@ describe("evaluateGate", () => {
 });
 
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -495,6 +499,7 @@ function fixtureGitEnv() {
     ["user.name", "Gate fixture"],
     ["user.email", "gate@example.invalid"],
     ["diff.renames", "true"],
+    ["commit.gpgsign", "false"],
   ];
   entries.forEach(([key, value], index) => {
     env["GIT_CONFIG_KEY_" + (count + index)] = key;
@@ -1152,13 +1157,14 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
   });
 
   it("flags .only in brand-new test files and checks uncommitted working-tree weakenings when GATE_CHECK_WORKTREE=true", () => {
+    const itOnly = "it." + "only";
     const newOnlyRes = evaluateGate({
       ...baseInput,
       modifiedTests: [
         {
           path: "src/new.test.ts",
           base: null,
-          head: 'it.only("focused", () => { expect(1).toBe(1); });\n',
+          head: `${itOnly}("focused", () => { expect(1).toBe(1); });\n`,
         },
       ],
     });
@@ -1189,7 +1195,7 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
       );
       writeFileSync(
         join(checkout, "untracked.test.mjs"),
-        'it.only("focused", () => { expect(1).toBe(1); });\n',
+        `${itOnly}("focused", () => { expect(1).toBe(1); });\n`,
       );
 
       const wtRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
@@ -1406,10 +1412,12 @@ describe("Round-3 gate integrity hardening", () => {
   });
 
   it("preserves multi-line template literal state in scanSkipMarkersDetailed", () => {
+    const itOnly = "it." + "only";
+    const descSkip = "describe." + "skip";
     const src = [
       "const fixture = `",
-      "  it.only('inside template', () => {});",
-      "  describe.skip('also inside template', () => {});",
+      `  ${itOnly}('inside template', () => {});`,
+      `  ${descSkip}('also inside template', () => {});`,
       "`;",
       'it("real test", () => { expect(fixture).toContain("only"); });',
     ].join("\n");
@@ -1420,15 +1428,61 @@ describe("Round-3 gate integrity hardening", () => {
     });
   });
 
-  it("matches verify-hook computeCommitFp12 and runs standalone when copied to temp dir", () => {
-    const repoDir = resolve(".");
-    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: repoDir,
-      encoding: "utf8",
-    }).trim();
-    const fpGate = computeCommitFp12(repoDir, headSha);
-    const fpHook = hookComputeCommitFp12(repoDir, headSha);
-    expect(fpGate).toBe(fpHook);
+  it("matches verify-hook computeCommitFp12 on a single-parent fixture and runs standalone from temp dir", () => {
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-standalone-"));
+    const scriptDir = mkdtempSync(join(taskTemp, "dikw-gate-script-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet");
+      writeFileSync(join(checkout, "a.txt"), "base\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "base");
+      const base = git("rev-parse", "HEAD").trim();
+
+      writeFileSync(join(checkout, "a.txt"), "changed\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "feat: change a");
+      const child = git("rev-parse", "HEAD").trim();
+
+      const fpGate = computeCommitFp12(checkout, child);
+      const fpHook = hookComputeCommitFp12(checkout, child);
+      expect(fpGate).toMatch(/^[0-9a-f]{12}$/);
+      expect(fpGate).toBe(fpHook);
+
+      // Rewrite child with its matching Verified-by trailer and run a copied script from os.tmpdir()
+      git(
+        "commit",
+        "--quiet",
+        "--amend",
+        "-m",
+        "feat: change a",
+        "-m",
+        `Verified-by: verify-check(full),fp:${fpGate}`,
+      );
+      const copiedScript = join(scriptDir, "check-gate-integrity.mjs");
+      copyFileSync(resolve("scripts/check-gate-integrity.mjs"), copiedScript);
+      const standaloneRes = spawnSync(process.execPath, [copiedScript], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: { ...env, GATE_BASE_REF: base, GATE_CHECK_TRAILERS: "true" },
+      });
+      expect(standaloneRes.status, standaloneRes.stderr).toBe(0);
+    } finally {
+      for (const dir of [checkout, scriptDir]) {
+        const owned = realpathSync.native(dir);
+        if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-")) {
+          rmSync(owned, { recursive: true, force: true });
+        }
+      }
+    }
 
     // Pair unstaged test moves deterministically
     const paired = pairUnstagedTestMoves(
@@ -1448,6 +1502,7 @@ describe("Round-3 gate integrity hardening", () => {
     const taskTemp = realpathSync.native(tmpdir());
     const checkout = mkdtempSync(join(taskTemp, "dikw-gate-r3-cli-"));
     const env = fixtureGitEnv();
+    const testOnly = "test." + "only";
     const git = (...args) =>
       execFileSync("git", args, {
         cwd: checkout,
@@ -1459,7 +1514,7 @@ describe("Round-3 gate integrity hardening", () => {
       git("init", "--quiet");
       writeFileSync(
         join(checkout, "notes.txt"),
-        'test.only("sneaky", () => { expect(1).toBe(1); });\n',
+        `${testOnly}("sneaky", () => { expect(1).toBe(1); });\n`,
       );
       mkdirSync(join(checkout, "src"), { recursive: true });
       writeFileSync(
@@ -1470,7 +1525,7 @@ describe("Round-3 gate integrity hardening", () => {
       git("commit", "--quiet", "-m", "Initial");
       const base = git("rev-parse", "HEAD").trim();
 
-      // (a) Rename non-test `notes.txt` -> `src/notes.spec.ts` containing `test.only`
+      // (a) Rename non-test `notes.txt` -> `src/notes.spec.ts` containing a focused test marker
       git("mv", "notes.txt", "src/notes.spec.ts");
       git("commit", "--quiet", "-m", "rename into test");
       const renameRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
@@ -1511,6 +1566,185 @@ describe("Round-3 gate integrity hardening", () => {
       const owned = realpathSync.native(checkout);
       if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-r3-cli-"))
         rmSync(owned, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores regex literals in skip scanner, allows documenting existing skips, rejects unverifiable trailers, and honors PR_HEAD_SHA", () => {
+    const itSkip = "it." + "skip";
+    const descOnly = "describe." + "only";
+    // Regex literals are test data, not executable skip markers
+    const regexSrc = [
+      `expect(src).toMatch(/${itSkip.replace(".", "\\.")}/);`,
+      `const re = /${descOnly.replace(".", "\\.")}/g;`,
+      `const ratio = a / b;`,
+    ].join("\n");
+    expect(scanSkipMarkersDetailed(regexSrc)).toEqual({
+      onlyCount: 0,
+      unannotatedSkipCount: 0,
+      annotatedSkipCount: 0,
+    });
+    expect(scanSkipMarkersDetailed(`const r = a / b; ${itSkip}("real", () => {});`)).toEqual({
+      onlyCount: 0,
+      unannotatedSkipCount: 1,
+      annotatedSkipCount: 0,
+    });
+
+    const emptyGate = {
+      coverage: { base: null, head: null },
+      bundle: { base: null, head: null },
+      retries: { base: null, head: null },
+      deletedTests: [],
+      machineryTouched: [],
+      hasOverrideLabel: false,
+    };
+
+    // Adding `// verify: allow-skip - reason` to an existing skip does not increase total skips
+    const docExisting = evaluateGate({
+      ...emptyGate,
+      modifiedTests: [
+        {
+          path: "src/existing.test.ts",
+          base: `${itSkip}("flaky", () => { expect(1).toBe(1); });\n`,
+          head: `${itSkip}("flaky", () => { expect(1).toBe(1); }); // verify: allow-skip - upstream flake\n`,
+        },
+      ],
+    });
+    expect(docExisting.ok).toBe(true);
+
+    // Adding a brand-new annotated skip to an existing file STILL increases total skips and fails
+    const addAnnotated = evaluateGate({
+      ...emptyGate,
+      modifiedTests: [
+        {
+          path: "src/existing.test.ts",
+          base: `it("ok", () => { expect(1).toBe(1); });\n`,
+          head: `it("ok", () => { expect(1).toBe(1); });\n${itSkip}("new", () => { expect(2).toBe(2); }); // verify: allow-skip - new\n`,
+        },
+      ],
+    });
+    expect(addAnnotated.ok).toBe(false);
+    expect(addAnnotated.violations.map((v) => v.code)).toContain("test-skip-added");
+
+    // Unverifiable trailers: merge commits require `Verified-by: none - <reason>`, and read errors fail closed
+    const mergeWithFp = evaluateCommitTrailers({
+      commits: [
+        {
+          sha: "1111111111111111111111111111111111111111",
+          message: "Merge branch 'main'\n\nVerified-by: verify-check(full),fp:000000000000\n",
+          isMerge: true,
+          expectedFp12: null,
+        },
+      ],
+    });
+    expect(mergeWithFp.ok).toBe(false);
+    expect(mergeWithFp.violations[0].code).toBe("unverifiable-verified-by-trailer");
+
+    const mergeWithNone = evaluateCommitTrailers({
+      commits: [
+        {
+          sha: "1111111111111111111111111111111111111111",
+          message: "Merge branch 'main'\n\nVerified-by: none - merge main into feature\n",
+          isMerge: true,
+          expectedFp12: null,
+        },
+      ],
+    });
+    expect(mergeWithNone.ok).toBe(true);
+
+    const readFailure = evaluateCommitTrailers({
+      commits: [
+        {
+          sha: "2222222222222222222222222222222222222222",
+          message: "feat: edit\n\nVerified-by: verify-check(full),fp:aaaaaaaaaaaa\n",
+          isMerge: false,
+          expectedFp12: null,
+        },
+      ],
+    });
+    expect(readFailure.ok).toBe(false);
+    expect(readFailure.violations[0].code).toBe("unverifiable-verified-by-trailer");
+
+    // normalizeBlobForFingerprint normalizes CRLF -> LF for text while preserving LF and binary bytes bit-for-bit
+    const lfBuf = Buffer.from("line1\nline2\n", "utf8");
+    const crlfBuf = Buffer.from("line1\r\nline2\r\n", "utf8");
+    expect(normalizeBlobForFingerprint(lfBuf, "src/a.ts").equals(lfBuf)).toBe(true);
+    expect(normalizeBlobForFingerprint(crlfBuf, "src/a.ts").equals(lfBuf)).toBe(true);
+    const binBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x00, 0x0a]);
+    expect(normalizeBlobForFingerprint(binBuf, "img.png").equals(binBuf)).toBe(true);
+
+    // Local --no-ff merge commit MUST be inspected when PR_HEAD_SHA is unset, and trailer guidance is shown without gate-change
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-noff-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet", "-b", "main");
+      writeFileSync(join(checkout, "f.txt"), "base\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "base");
+      const base = git("rev-parse", "HEAD").trim();
+
+      git("checkout", "--quiet", "-b", "side");
+      writeFileSync(join(checkout, "f.txt"), "side\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "side change");
+      const sideSha = git("rev-parse", "HEAD").trim();
+      const sideFp = computeCommitFp12(checkout, sideSha);
+      git(
+        "commit",
+        "--quiet",
+        "--amend",
+        "-m",
+        "side change",
+        "-m",
+        `Verified-by: verify-check(full),fp:${sideFp}`,
+      );
+      const sideAmended = git("rev-parse", "HEAD").trim();
+
+      git("checkout", "--quiet", "main");
+      git("checkout", "--quiet", "-b", "feat");
+      // Real local --no-ff merge whose 1st parent is base and 2nd parent is sideAmended, WITHOUT a Verified-by trailer
+      git("merge", "--quiet", "--no-ff", sideAmended, "-m", "Merge side without trailer");
+
+      // Without PR_HEAD_SHA: local merge commit is inspected and fails with trailer remediation (no gate-change suggestion)
+      const localRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_CHECK_TRAILERS: "true",
+          GATE_HAS_OVERRIDE: "false",
+        },
+      });
+      expect(localRes.status).toBe(1);
+      expect(localRes.stderr).toContain("missing-verified-by-trailer");
+      expect(localRes.stderr).toContain("CANNOT be overridden");
+      expect(localRes.stderr).not.toContain("a maintainer can add the `gate-change` label");
+
+      // With PR_HEAD_SHA set to sideAmended (simulating GitHub's synthetic PR merge): unwraps cleanly and passes!
+      const ciRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_CHECK_TRAILERS: "true",
+          PR_HEAD_SHA: sideAmended,
+        },
+      });
+      expect(ciRes.status, ciRes.stderr).toBe(0);
+    } finally {
+      const owned = realpathSync.native(checkout);
+      if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-noff-")) {
+        rmSync(owned, { recursive: true, force: true });
+      }
     }
   });
 });

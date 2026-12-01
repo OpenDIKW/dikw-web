@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -91,12 +92,26 @@ const DEFAULT_CHECKS_JSON = JSON.stringify(
 function makeTempRepo(prefix = "dikw-vh-", { withChecks = true, legacyChecks = false } = {}) {
   const baseTemp = realpathSync.native(tmpdir());
   const dir = mkdtempSync(join(baseTemp, prefix));
-  const gitEnv = cleanFixtureEnv({
+  const cleanup = () => {
+    const owned = realpathSync.native(dir);
+    if (owned.startsWith(baseTemp) && owned.includes(prefix)) {
+      rmSync(owned, { recursive: true, force: true });
+    }
+  };
+  const baseEnv = cleanFixtureEnv({
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.invalid",
     GIT_COMMITTER_NAME: "Test",
     GIT_COMMITTER_EMAIL: "test@example.invalid",
   });
+  const count = Number(baseEnv.GIT_CONFIG_COUNT ?? 0);
+  const safeCount = Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  const gitEnv = {
+    ...baseEnv,
+    [`GIT_CONFIG_KEY_${safeCount}`]: "commit.gpgsign",
+    [`GIT_CONFIG_VALUE_${safeCount}`]: "false",
+    GIT_CONFIG_COUNT: String(safeCount + 1),
+  };
   const git = (...args) =>
     execFileSync("git", args, {
       cwd: dir,
@@ -105,33 +120,34 @@ function makeTempRepo(prefix = "dikw-vh-", { withChecks = true, legacyChecks = f
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-  git("init", "--quiet", "-b", "main");
-  writeFileSync(join(dir, "README.md"), "# Demo\n");
-  mkdirSync(join(dir, "src"), { recursive: true });
-  writeFileSync(join(dir, "src/app.ts"), "export const v = 1;\n");
-  writeFileSync(
-    join(dir, "src/app.test.ts"),
-    'import { it, expect } from "vitest";\nit("works", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
-  );
-  if (withChecks) {
-    const rel = legacyChecks ? "harness/verify/checks.json" : ".harness/verify/checks.json";
-    mkdirSync(join(dir, dirname(rel)), { recursive: true });
-    writeFileSync(join(dir, rel), DEFAULT_CHECKS_JSON + "\n");
+  let baseSha;
+  try {
+    git("init", "--quiet", "-b", "main");
+    writeFileSync(join(dir, "README.md"), "# Demo\n");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/app.ts"), "export const v = 1;\n");
+    writeFileSync(
+      join(dir, "src/app.test.ts"),
+      'import { it, expect } from "vitest";\nit("works", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+    );
+    if (withChecks) {
+      const rel = legacyChecks ? "harness/verify/checks.json" : ".harness/verify/checks.json";
+      mkdirSync(join(dir, dirname(rel)), { recursive: true });
+      writeFileSync(join(dir, rel), DEFAULT_CHECKS_JSON + "\n");
+    }
+    git("add", ".");
+    git("commit", "--quiet", "-m", "initial commit");
+    baseSha = git("rev-parse", "HEAD").trim();
+  } catch (err) {
+    cleanup();
+    throw err;
   }
-  git("add", ".");
-  git("commit", "--quiet", "-m", "initial commit");
-  const baseSha = git("rev-parse", "HEAD").trim();
 
   return {
     dir,
     baseSha,
     git,
-    cleanup() {
-      const owned = realpathSync.native(dir);
-      if (owned.startsWith(baseTemp) && owned.includes(prefix)) {
-        rmSync(owned, { recursive: true, force: true });
-      }
-    },
+    cleanup,
   };
 }
 
@@ -1319,9 +1335,22 @@ describe("Round-3 security & correctness hardening", () => {
   it("Item 4: blocks unexplained clean HEAD advancement on Stop and allows verified/approved commits", () => {
     const repo = makeTempRepo("dikw-vh-r3-head-");
     try {
-      // Verify computeCommitFp12 reproduces real commits bit-for-bit
-      const curRepoDir = resolve(".");
-      expect(computeCommitFp12(curRepoDir, "6aa46ff783db")).toBe("43dac7e8ad25");
+      // Verify computeCommitFp12 reproduces a deterministic single-parent fixture commit bit-for-bit
+      // without depending on live repo history (which is shallow in CI).
+      const parentSha = repo.git("rev-parse", "HEAD").trim();
+      const body = "deterministic fixture content\n";
+      writeFileSync(join(repo.dir, "README.md"), body);
+      const expectedFileHash = createHash("sha256").update(body, "utf8").digest("hex");
+      const expectedFp12 = createHash("sha256")
+        .update(`${parentSha}\nREADME.md\0FILE:${expectedFileHash}\n`, "utf8")
+        .digest("hex")
+        .slice(0, 12);
+      const preCommitSnap = computeTreeFingerprint(repo.dir);
+      expect(preCommitSnap.fp12).toBe(expectedFp12);
+      repo.git("add", "README.md");
+      repo.git("commit", "--quiet", "-m", "deterministic fixture commit");
+      const fixtureCommitSha = repo.git("rev-parse", "HEAD").trim();
+      expect(computeCommitFp12(repo.dir, fixtureCommitSha)).toBe(expectedFp12);
 
       // Start session baseline
       expect(
@@ -1599,6 +1628,213 @@ describe("Round-3 security & correctness hardening", () => {
       expect(last.event).toBe("stop-circuit-breaker-write-failed");
       expect(last.needs_human_saved).toBe(true);
       expect(last.blocked_evidence_saved).toBe(false);
+    } finally {
+      repo.cleanup();
+    }
+  });
+});
+
+describe("PR #287 Round 2 hardening (multi-layer, theme, amend, Stop HEAD & CRLF)", () => {
+  it("accumulates ALL runtime layers for overlapping Core+UI files and requires distinct light+dark screenshots", () => {
+    const repo = makeTempRepo("dikw-vh-r2-layers-");
+    try {
+      mkdirSync(join(repo.dir, "src/pages"), { recursive: true });
+      writeFileSync(
+        join(repo.dir, "src/pages/GraphPage.tsx"),
+        "export const GraphPage = () => null;\n",
+      );
+      const snap = computeTreeFingerprint(repo.dir);
+
+      // Core-only proof WITHOUT UI screenshots MUST fail for GraphPage.tsx (Codex P2 / CodeRabbit #11)
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["core-smoke.log"],
+        proofLineOverride: `- \`.verify/proof/${snap.fp12}/core-smoke.log\` — ran smoke:core against live dikw-core /v1`,
+      });
+      const coreOnlyRes = verifyEvidenceDetailed(repo.dir);
+      expect(coreOnlyRes.ok).toBe(false);
+      expect(coreOnlyRes.reason).toContain("light and dark");
+
+      // Two light-only screenshots MUST also fail (CodeRabbit minor: distinct light + dark)
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["light-desktop.png", "light-mobile.png", "core-smoke.log"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/light-desktop.png\` — light mode desktop\n` +
+          `- \`.verify/proof/${snap.fp12}/light-mobile.png\` — light mode mobile\n` +
+          `- \`.verify/proof/${snap.fp12}/core-smoke.log\` — smoke:core /v1 live verification`,
+      });
+      const twoLightRes = verifyEvidenceDetailed(repo.dir);
+      expect(twoLightRes.ok).toBe(false);
+      expect(twoLightRes.reason).toContain("light and dark");
+
+      // Distinct light + dark screenshots WITHOUT Core marker MUST fail
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["light.png", "dark.png"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/light.png\` — light mode\n` +
+          `- \`.verify/proof/${snap.fp12}/dark.png\` — dark mode`,
+      });
+      const uiOnlyRes = verifyEvidenceDetailed(repo.dir);
+      expect(uiOnlyRes.ok).toBe(false);
+      expect(uiOnlyRes.reason).toContain("core");
+
+      // Distinct light + dark screenshots + Core proof passes!
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["light.png", "dark.png", "core-smoke.log"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/light.png\` — light mode\n` +
+          `- \`.verify/proof/${snap.fp12}/dark.png\` — dark mode\n` +
+          `- \`.verify/proof/${snap.fp12}/core-smoke.log\` — smoke:core against live dikw-core /v1`,
+      });
+      expect(verifyEvidenceDetailed(repo.dir).ok).toBe(true);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("rejects git commit --amend with a HEAD-based fingerprint and rejects malformed .harness/manifest.json", () => {
+    const repo = makeTempRepo("dikw-vh-r2-amend-");
+    try {
+      writeFileSync(join(repo.dir, "README.md"), "# Updated\n");
+      repo.git("add", "README.md");
+      const snap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — checked",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+        proofFiles: ["cli.log"],
+        proofLineOverride: `- \`.verify/proof/${snap.fp12}/cli.log\` — verified docs`,
+      });
+
+      const amendRes = evaluateCommitGate(repo.dir, {
+        command: `git commit --amend -m "amend" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+        commandCwd: repo.dir,
+        sessionId: "s-amend",
+        client: "claude",
+      });
+      expect(amendRes.allowed).toBe(false);
+      expect(amendRes.message).toContain("--amend");
+
+      // Malformed `.harness/manifest.json` must fail evidence validation
+      writeFileSync(join(repo.dir, ".harness/manifest.json"), "{ invalid json");
+      const badManifest = verifyEvidenceDetailed(repo.dir);
+      expect(badManifest.ok).toBe(false);
+      expect(badManifest.reason).toContain(".harness/manifest.json");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("verifies resulting HEAD commit on Stop (not parent-only approval), checks HEAD advance with dirty files, and blocks unattributed edits despite peer shell mutator", async () => {
+    const repo = makeTempRepo("dikw-vh-r2-stop-");
+    try {
+      // (a) PreToolUse approves a commit on parent P, commit aborts, unverified commit lands on P -> Stop MUST block!
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-abort", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      writeFileSync(join(repo.dir, "README.md"), "verified change\n");
+      repo.git("add", "README.md");
+      const snap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — checked",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+        proofFiles: ["cli.log"],
+        proofLineOverride: `- \`.verify/proof/${snap.fp12}/cli.log\` — verified`,
+      });
+      const approved = evaluateCommitGate(repo.dir, {
+        command: `git commit -m "ok" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+        commandCwd: repo.dir,
+        sessionId: "s-abort",
+        client: "claude",
+      });
+      expect(approved.allowed).toBe(true);
+      // Suppose the approved commit aborted and an unhooked unverified commit landed on the same parent:
+      repo.git("commit", "--quiet", "-m", "sneaky commit without trailer");
+      const stopAfterAbort = JSON.parse(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-abort", cwd: repo.dir }),
+        }).stdout.trim(),
+      );
+      expect(stopAfterAbort.decision).toBe("block");
+      expect(stopAfterAbort.reason).toContain("HEAD advanced");
+
+      // (b) Dirty-tree Stop branch MUST still catch unverified HEAD advance when unrelated dirty file stays unchanged
+      writeFileSync(join(repo.dir, "unrelated-dirty.txt"), "preexisting dirty\n");
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-dirty-head", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-dirty-head",
+          cwd: repo.dir,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo.dir, "README.md") },
+        }),
+      });
+      writeFileSync(join(repo.dir, "README.md"), "committed while dirty file remains\n");
+      repo.git("add", "README.md");
+      repo.git("commit", "--quiet", "-m", "unverified commit with dirty tree");
+      const stopDirtyHead = JSON.parse(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-dirty-head", cwd: repo.dir }),
+        }).stdout.trim(),
+      );
+      expect(stopDirtyHead.decision).toBe("block");
+      expect(stopDirtyHead.reason).toContain("HEAD advanced");
+
+      // (c) Peer session's `ran_shell_mutator` MUST NOT wipe unattributed edits in another session's effectiveDelta
+      rmSync(join(repo.dir, "unrelated-dirty.txt"), { force: true });
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-unhooked", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      await new Promise((r) => setTimeout(r, 15));
+      // Peer runs a shell mutator (without path-level attribution for src/app.ts)
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-peer-shell",
+          cwd: repo.dir,
+          tool_name: "Bash",
+          tool_input: { command: "npm run lint -- --fix" },
+        }),
+      });
+      // Unhooked edit changes src/app.ts
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 999;\n");
+      const stopUnhooked = JSON.parse(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-unhooked", cwd: repo.dir }),
+        }).stdout.trim(),
+      );
+      expect(stopUnhooked.decision).toBe("block");
+      expect(stopUnhooked.reason).toContain("src/app.ts");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("normalizes CRLF text working-tree files to match LF committed blobs in computeCommitFp12", () => {
+    const repo = makeTempRepo("dikw-vh-r2-crlf-");
+    try {
+      writeFileSync(join(repo.dir, ".gitattributes"), "* text=auto eol=lf\n");
+      repo.git("add", ".gitattributes");
+      repo.git("commit", "--quiet", "-m", "add gitattributes");
+
+      writeFileSync(join(repo.dir, "README.md"), "line one\r\nline two\r\n");
+      const crlfSnap = computeTreeFingerprint(repo.dir);
+
+      repo.git("add", "README.md");
+      repo.git("commit", "--quiet", "-m", "crlf commit");
+      const committedSha = repo.git("rev-parse", "HEAD").trim();
+      expect(computeCommitFp12(repo.dir, committedSha)).toBe(crlfSnap.fp12);
     } finally {
       repo.cleanup();
     }

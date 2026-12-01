@@ -18,7 +18,7 @@ Refs: `README.md`, `docs/tdd.md`, `docs/ui-checklist.md`, `docs/shared-packages.
   - Run `dikw-web-verify` (`node scripts/verify-check.mjs`, `scripts/verify-hook.mjs triggers` + `evidence-check`) before stopping or committing.
   - Commits require matching `.verify/evidence.md` (`VERDICT: PASS`) and a `Verified-by: ...,fp:<fp12>` trailer; log CI-watch via `scripts/loop-log.mjs`.
   - `scripts/check-gate-integrity.mjs` (`gate-integrity` CI job from base ref) blocks lowering coverage (`60/45/55/60`), shrinking `coverage.include`, widening `coverage.exclude`, or altering `scripts.verify`'s existing prefix/sub-scripts.
-  - Also blocks raising `check-bundle.mjs` budgets or Playwright CI `retries`, deleting/skipping tests or `expect()`, weakening `.harness/verify/checks.json`, missing `Verified-by:` trailers, or editing `isMachineryPath` without human `gate-change` label.
+  - Also blocks raising `check-bundle.mjs` budgets or Playwright CI `retries`, deleting/skipping tests or `expect()`, weakening `.harness/verify/checks.json`, missing `Verified-by:` trailers, or editing any path matched by `isMachineryPath` without human `gate-change` label.
 - **Live Core & UI**:
   - Run `smoke:core` (`dikw-web-smoke-core`) after `dikw-core` bumps, `live:verify` (Docker GHCR core + Postgres + `.env.core`) for integration, and `dikw-web-verify-frontend` (`docs/ui-checklist.md`, light + dark) for UI edits.
 - **Shared packages**:

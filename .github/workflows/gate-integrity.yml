@@ -10,6 +10,8 @@ concurrency:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 jobs:
   gate-integrity:
@@ -37,8 +39,9 @@ jobs:
 
       - name: Check gate integrity (from base branch)
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           GATE_BASE_REF: ${{ github.event.pull_request.base.sha }}
-          GATE_HAS_OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'gate-change') }}
           GATE_CHECK_TRAILERS: "true"
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -46,6 +49,12 @@ jobs:
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
         run: |
+          live_labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --paginate --jq '.[].name')"
+          if printf '%s\n' "$live_labels" | grep -Fxq "gate-change"; then
+            export GATE_HAS_OVERRIDE="true"
+          else
+            export GATE_HAS_OVERRIDE="false"
+          fi
           base_script="$(mktemp "${RUNNER_TEMP:-/tmp}/check-gate-integrity.XXXXXX.mjs")"
           trap 'rm -f "$base_script"' EXIT
           git show "${GATE_BASE_REF}:scripts/check-gate-integrity.mjs" > "$base_script"

@@ -12,9 +12,9 @@
 // Usage:
 //   node scripts/verify-check.mjs [--full] [--allow-gate-change] [--repo-root <path>] [--base <ref>]
 
-import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import {
@@ -25,6 +25,108 @@ import {
   revokeStamp,
   writeStamp,
 } from "./verify-hook.mjs";
+
+const GIT_LOCAL_ENV_VARS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_PREFIX",
+]);
+
+function cleanGitEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!GIT_LOCAL_ENV_VARS.has(k.toUpperCase())) env[k] = v;
+  }
+  return env;
+}
+
+function isInternalVerifyPath(rel) {
+  const norm = String(rel || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\/+/, "");
+  if (norm === ".verify" || norm.startsWith(".verify/")) return true;
+  if (norm === ".loop-log.jsonl") return true;
+  if (norm === ".claude/delivery" || norm.startsWith(".claude/delivery/")) return true;
+  if (norm.startsWith(".claude/.verify-")) return true;
+  return norm === ".claude/verify-gate-observe.jsonl";
+}
+
+/**
+ * Capture nanosecond-resolution stat metadata (`ino`, `size`, `mtimeNs`, `ctimeNs`, `mode`)
+ * for all tracked and dirty/untracked non-internal files so ABA edit+restore mutations
+ * occurring during a stage are detected even when final bytes match.
+ */
+export function captureFileStatSnapshot(repoRoot, extraPaths = []) {
+  const paths = new Set();
+  try {
+    const raw = execFileSync("git", ["ls-files", "-z"], {
+      cwd: repoRoot,
+      env: cleanGitEnv(),
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    for (const entry of raw.split("\0")) {
+      if (entry && !isInternalVerifyPath(entry)) paths.add(entry);
+    }
+  } catch {
+    // Unborn or empty index; fall back to extraPaths.
+  }
+  for (const rel of extraPaths) {
+    if (rel && !isInternalVerifyPath(rel)) paths.add(rel);
+  }
+  const snapshot = new Map();
+  for (const rel of [...paths].sort()) {
+    const st = lstatSync(join(repoRoot, rel), { bigint: true, throwIfNoEntry: false });
+    snapshot.set(
+      rel,
+      st ? `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}` : "MISSING",
+    );
+  }
+  return snapshot;
+}
+
+function hasStatSnapshotDrifted(before, after) {
+  if (before.size !== after.size) return true;
+  for (const [k, v] of before) {
+    if (after.get(k) !== v) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse ANSI-stripped Playwright summary passed-test counts from a stage's
+ * combined stdout+stderr output, ignoring Vitest's `Test Files` and `Tests` lines.
+ */
+export function parsePlaywrightPassedCount(rawOutput) {
+  if (!rawOutput || typeof rawOutput !== "string") return 0;
+  const clean = stripVTControlCharacters(rawOutput);
+  let passed = 0;
+
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^(?:Test Files|Tests)\b/i.test(line)) continue;
+
+    const standalone = /^(\d+)\s+passed(?:\s*\(|$)/i.exec(line);
+    if (standalone) {
+      passed += Number(standalone[1]);
+      continue;
+    }
+
+    const inline =
+      /\b(\d+)\s+passed\b.*\b\d+\s+(?:skipped|flaky|failed)\b/i.exec(line) ||
+      /\b\d+\s+(?:skipped|flaky|failed)\b.*\b(\d+)\s+passed\b/i.exec(line);
+    if (inline) {
+      passed += Number(inline[1]);
+    }
+  }
+
+  return passed;
+}
 
 /**
  * Parse ANSI-stripped Vitest & Playwright summary skip counts from a stage's
@@ -200,6 +302,7 @@ export async function runVerifyCheck({
   revokeStamp(repoRoot);
 
   const pre = computeTreeFingerprint(repoRoot);
+  const preStats = captureFileStatSnapshot(repoRoot, Object.keys(pre.digests));
   const baseSha = resolveBaseSha(repoRoot, explicitBase);
   const changedPaths = collectChangedPaths(repoRoot, baseSha);
   const tier = forceFull ? "full" : isDocsOnlyDiff(changedPaths) ? "docs" : "full";
@@ -221,8 +324,29 @@ export async function runVerifyCheck({
       );
       return { ok: false, exitCode: code, tier, failedStage: stage.name, stamp: null };
     }
+    if (tier === "full" && stage.name === "verify") {
+      const pwPassed = parsePlaywrightPassedCount(output);
+      if (pwPassed <= 0) {
+        process.stderr.write(
+          "verify-check: stage 'verify' reported 0 passed Playwright E2E tests; stamp NOT recorded.\n",
+        );
+        return { ok: false, exitCode: 1, tier, failedStage: "verify", stamp: null };
+      }
+    }
     if (stage.name === "verify" || stage.name === "gate-tests") {
       skippedTests += parseSkippedTestCount(output);
+    }
+    const mid = computeTreeFingerprint(repoRoot);
+    const midStats = captureFileStatSnapshot(repoRoot, Object.keys(mid.digests));
+    if (
+      mid.headSha !== pre.headSha ||
+      mid.treeFingerprint !== pre.treeFingerprint ||
+      hasStatSnapshotDrifted(preStats, midStats)
+    ) {
+      process.stderr.write(
+        `verify-check: working tree mutated during stage '${stage.name}'; stamp NOT recorded.\n`,
+      );
+      return { ok: false, exitCode: 1, tier, failedStage: "fingerprint-drift", stamp: null };
     }
   }
 
