@@ -12,8 +12,6 @@
 //   {claude,codex,antigravity}-pretool
 //   {claude,codex,antigravity}-stop
 //   fingerprint
-//   stamp [--tier <full|docs>] [--allow-gate-change] [--stage <name>]...
-//         [--expect-head <sha>] [--expect-fingerprint <fp>]
 //   check
 //   triggers [--base <ref>] [--allow-gate-change] [--json]
 //   evidence-check [--base <ref>]
@@ -53,6 +51,12 @@ export const DEFAULT_MODE = "enforce";
 export const MAX_SESSION_BLOCKS = 2;
 export const MAX_STOP_BLOCKS = 3;
 const ACTIVE_SESSION_MAX_AGE_MS = 7200 * 1000;
+const MAX_NESTED_SHELL_DEPTH = 6;
+
+export const REQUIRED_STAGES = {
+  full: ["harness-doctor", "verify", "check:bundle", "check:gate"],
+  docs: ["harness-doctor", "lint", "format:check", "build:packages", "gate-tests", "check:gate"],
+};
 
 // Clients whose file-edit tools are exhaustively covered by PreToolUse hooks.
 // Codex is intentionally omitted so an unhooked `apply_patch` falls back to
@@ -105,7 +109,6 @@ const ALLOW_SKIP_COMMENT_RE = /\/\/\s*verify:\s*allow-skip\s*-\s*(.+?)\s*$/i;
 const CAT_HEREDOC_RE =
   /^\$\(\s*cat\s+<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\2[ \t]*\r?\n?\)$/;
 const VERIFIED_BY_NONE_RE = /^none\s*-\s*(\S.*)$/i;
-const SKIP_REASON_RE = /\[skip-verify:\s*([^\]\r\n]+?)\s*\]/i;
 const EVIDENCE_KEY_RE =
   /^(?:#{1,6}\s+|[-*]\s+)?(?:\*\*)?([A-Z][A-Z0-9-]*)(?:\*\*)?(?:\s*:\s*(.*)|\s*)$/;
 const EVIDENCE_KNOWN_KEYS = new Set([
@@ -127,6 +130,26 @@ const TEST_FAILURE_PATTERNS = [
 ];
 const PROOF_PATH_RE = /(?:\.\/)?\.verify\/proof\/[^\s`'"<>)\],;]+/g;
 const BACKTICK_TOKEN_RE = /`([^`\r\n]+)`/g;
+const IMAGE_PROOF_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+
+const RUNTIME_UI_PATTERNS = ["src/**", "packages/web-ui/**", "public/**"];
+const RUNTIME_CORE_PATTERNS = [
+  "packages/web-client/src/core/**",
+  "packages/web-client/src/types/index.ts",
+  "docs/core-contract.md",
+  "scripts/smoke-core.mjs",
+  "scripts/live-core/**",
+  "tests/e2e/fixtures.ts",
+  "tests/e2e/mockApi.ts",
+  "tests/e2e/fixtures/**",
+];
+const RUNTIME_SERVER_PATTERNS = ["server/**", "packages/web-server/**", "packages/web-client/**"];
+
+const LAYER_MARKER_RE = {
+  ui: /\b(?:ui|browser|playwright|light|dark|screenshot)\b/i,
+  server: /\b(?:server|http|sse|curl|sidecar|bff|api)\b/i,
+  core: /\b(?:core|smoke:core|live:verify|\/v1)\b/i,
+};
 
 const SEPARATOR_CHARS = new Set([";", "&", "|", "\n"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -289,6 +312,9 @@ const FIND_MUTATING_FLAGS = new Set([
   "-fprintf",
   "-fls",
 ]);
+const POSIX_SHELL_EXES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const PWSH_SHELL_EXES = new Set(["pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
+const REDIR_OP_RE = /^(?:\d*(?:>>|>&|>|<<<|<<|<&|<>|<)|&>>|&>)$/;
 const PATCH_FILE_HEADER_RE =
   /^(?:\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+|\*\*\*\s+Move to:\s+)(.+?)\s*$/gm;
 const UNIFIED_DIFF_HEADER_RE = /^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/gm;
@@ -309,6 +335,15 @@ function normalizeRel(rel) {
   let norm = String(rel || "").replaceAll("\\", "/");
   while (norm.startsWith("./")) norm = norm.slice(2);
   return norm;
+}
+
+function safeLstat(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return null;
+    throw err;
+  }
 }
 
 export function isInternalPath(rel) {
@@ -337,13 +372,6 @@ export function resolveMode(raw = null) {
     .toLowerCase();
   if (val === "off" || val === "observe" || val === "enforce") return val;
   return DEFAULT_MODE;
-}
-
-export function extractSkipReason(command) {
-  const match = String(command || "").match(SKIP_REASON_RE);
-  if (!match) return null;
-  const reason = match[1].trim();
-  return reason || null;
 }
 
 function isLiteralPathspec(tok) {
@@ -398,11 +426,7 @@ const DOCS_ONLY_FORBIDDEN_EXT_RE =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|css|scss|sass|less|html|htm|sh|bash|zsh|ps1|py|rb|rules)$/i;
 
 const DOCS_ONLY_ALLOWED_PATTERNS = [
-  "AGENTS.md",
-  "README.md",
-  "CHANGELOG.md",
-  "CONTEXT.md",
-  "DESIGN.md",
+  "*.md",
   "docs/**",
   ".harness/README.md",
   ".harness/manifest.json",
@@ -608,7 +632,7 @@ function extractInlineHeredocs(command, escape = "\\") {
         i += 1;
         continue;
       }
-      if (ch === "#" && (i === 0 || " \t\r\n;&|".includes(line[i - 1]))) {
+      if (ch === "#" && (i === 0 || " \t\r\n;&|()".includes(line[i - 1]))) {
         rewritten += line.slice(i);
         break;
       }
@@ -719,12 +743,12 @@ function stripShellComments(command, escape = "\\") {
       i += 1;
       continue;
     }
-    if (ch === "#" && (i === 0 || " \t\r\n;&|".includes(command[i - 1]))) {
+    if (ch === "#" && (i === 0 || " \t\r\n;&|()".includes(command[i - 1]))) {
       while (i < n && command[i] !== "\n") i += 1;
       continue;
     }
     out += ch;
-    atWordStart = " \t\r\n;&|<>".includes(ch);
+    atWordStart = " \t\r\n;&|<>()".includes(ch);
     i += 1;
   }
   return out;
@@ -732,7 +756,9 @@ function stripShellComments(command, escape = "\\") {
 
 /**
  * POSIX/PowerShell-compatible shell tokenizer returning null on unclosed quotes.
- * Punctuation chars (`;`, `&`, `|`, `<`, `>`, `\n`) emit separate operator tokens.
+ * Emits separate operator tokens for `;`, `&`, `|`, `<`, `>`, `\n`, and unquoted
+ * subshell `(` / `)` while keeping `$(...)` command substitutions intact and
+ * attaching fd prefixes (`2>`, `2>&`) directly to redirection operators.
  */
 function tokenizeShell(input, escape = "\\") {
   const tokens = [];
@@ -740,6 +766,9 @@ function tokenizeShell(input, escape = "\\") {
   let hasToken = false;
   let inSingle = false;
   let inDouble = false;
+  let cmdSubstDepth = 0;
+  let cmdSubstSingle = false;
+  let cmdSubstDouble = false;
   const punct = new Set([";", "&", "|", "<", ">", "\n"]);
   const ws = new Set([" ", "\t", "\r"]);
 
@@ -755,6 +784,60 @@ function tokenizeShell(input, escape = "\\") {
   const n = input.length;
   while (i < n) {
     const ch = input[i];
+
+    // Inside unquoted `$(...)` command substitution: keep balanced as part of current token.
+    if (cmdSubstDepth > 0) {
+      if (cmdSubstSingle) {
+        current += ch;
+        if (ch === "'") cmdSubstSingle = false;
+        i += 1;
+        continue;
+      }
+      if (cmdSubstDouble) {
+        if (ch === escape && i + 1 < n) {
+          current += input.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        current += ch;
+        if (ch === '"') cmdSubstDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === escape && i + 1 < n) {
+        current += input.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        cmdSubstSingle = true;
+        current += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        cmdSubstDouble = true;
+        current += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "(") {
+        cmdSubstDepth += 1;
+        current += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        cmdSubstDepth -= 1;
+        current += ch;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+
     if (inSingle) {
       if (ch === "'") {
         inSingle = false;
@@ -769,7 +852,6 @@ function tokenizeShell(input, escape = "\\") {
       if (ch === escape && i + 1 < n) {
         const next = input[i + 1];
         if (escape === "\\") {
-          // POSIX double-quote escape rules: \, ", $, `, newline
           if (next === "\n") {
             i += 2;
             continue;
@@ -802,8 +884,29 @@ function tokenizeShell(input, escape = "\\") {
       i += 1;
       continue;
     }
-    if (punct.has(ch)) {
+    if (ch === "$" && input[i + 1] === "(") {
+      hasToken = true;
+      current += "$(";
+      cmdSubstDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
       flush();
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+    if (punct.has(ch)) {
+      // Preserve fd-prefixed redirections like `2>&1` or `2>/tmp/err` as a single redir operator.
+      let fdPrefix = "";
+      if ((ch === ">" || ch === "<") && hasToken && /^\d+$/.test(current)) {
+        fdPrefix = current;
+        current = "";
+        hasToken = false;
+      } else {
+        flush();
+      }
       if (ch === "\n") {
         tokens.push("\n");
         i += 1;
@@ -812,7 +915,6 @@ function tokenizeShell(input, escape = "\\") {
       let op = ch;
       i += 1;
       while (i < n && punct.has(input[i]) && input[i] !== "\n") {
-        // Keep redirections/operators like &&, ||, <<, >>, &>, &>> grouped
         const pair = op + input[i];
         if (
           pair === "&&" ||
@@ -824,6 +926,7 @@ function tokenizeShell(input, escape = "\\") {
           pair === "&>>" ||
           pair === ">&" ||
           pair === "<&" ||
+          pair === "<>" ||
           pair === ";;"
         ) {
           op = pair;
@@ -832,7 +935,7 @@ function tokenizeShell(input, escape = "\\") {
           break;
         }
       }
-      tokens.push(op);
+      tokens.push(fdPrefix + op);
       continue;
     }
     if (ch === escape) {
@@ -869,7 +972,7 @@ function tokenizeShell(input, escape = "\\") {
     i += 1;
   }
 
-  if (inSingle || inDouble) return null;
+  if (inSingle || inDouble || cmdSubstDepth > 0) return null;
   flush();
   return tokens;
 }
@@ -893,12 +996,24 @@ function splitShellSegmentsWithOpsAndHeredocs(command, { windowsShell = false } 
   const segments = [];
   let current = [];
   let pendingOp = null;
+  const flushCurrent = () => {
+    if (current.length > 0) {
+      segments.push({ op: pendingOp, tokens: current });
+      current = [];
+    }
+  };
+
   for (const tok of tokens) {
+    if (tok === "(" || tok === ")") {
+      flushCurrent();
+      segments.push({ op: pendingOp, tokens: [tok] });
+      pendingOp = tok;
+      continue;
+    }
     if (isSeparator(tok)) {
       const normOp = tok.replaceAll("\n", "") || "\n";
       if (current.length > 0) {
-        segments.push({ op: pendingOp, tokens: current });
-        current = [];
+        flushCurrent();
         pendingOp = normOp;
       } else if (pendingOp === null || normOp !== "\n") {
         pendingOp = normOp;
@@ -907,18 +1022,50 @@ function splitShellSegmentsWithOpsAndHeredocs(command, { windowsShell = false } 
       current.push(tok);
     }
   }
-  if (current.length > 0) {
-    segments.push({ op: pendingOp, tokens: current });
-  }
+  flushCurrent();
   return { segments, heredocBodies: bodies };
 }
 
-function segmentHasOutputRedirection(tokens) {
-  return tokens.some((tok) => tok.startsWith(">") || tok === "&>" || tok === "&>>");
-}
+/**
+ * Strip redirection operators & targets (e.g. `>/tmp/log`, `2>&1`, `</dev/null`)
+ * and group delimiters (`{`, `}`, `!`) from a segment's tokens while preserving
+ * `hasOutputRedir` / `hasInputRedir` and returning any extracted redirection target paths.
+ */
+function stripSegmentRedirections(tokens) {
+  let start = 0;
+  while (start < tokens.length && (tokens[start] === "{" || tokens[start] === "!")) {
+    start += 1;
+  }
+  let end = tokens.length;
+  while (end > start && tokens[end - 1] === "}") {
+    end -= 1;
+  }
 
-function segmentHasInputRedirection(tokens) {
-  return tokens.some((tok) => tok.startsWith("<"));
+  const cleanTokens = [];
+  const redirTargets = [];
+  let hasOutputRedir = false;
+  let hasInputRedir = false;
+
+  for (let i = start; i < end; i++) {
+    const tok = tokens[i];
+    if (REDIR_OP_RE.test(tok)) {
+      if (tok.includes(">")) hasOutputRedir = true;
+      if (tok.includes("<")) hasInputRedir = true;
+      if (i + 1 < end) {
+        const target = tokens[i + 1];
+        if (tok.includes(">") && !tok.endsWith(">&")) redirTargets.push(target);
+        i += 1;
+      }
+      continue;
+    }
+    // Handle combined token like `2>&1` if produced by any fallback
+    if (/^\d*>&\d+$/.test(tok) || /^\d*>&-$/.test(tok)) {
+      hasOutputRedir = true;
+      continue;
+    }
+    cleanTokens.push(tok);
+  }
+  return { cleanTokens, hasOutputRedir, hasInputRedir, redirTargets };
 }
 
 function extractSegmentHeredoc(tokens, heredocBodies) {
@@ -973,6 +1120,40 @@ function segmentCommandName(tokens, { windowsNames = false } = {}) {
   const { rest } = stripEnvPrefix(tokens);
   if (!rest.length) return null;
   return exeName(rest[0], windowsNames);
+}
+
+function extractNestedShellScript(tokens, { windowsNames = false } = {}) {
+  const { rest } = stripEnvPrefix(tokens);
+  if (rest.length < 3) return null;
+  const cmd = exeName(rest[0], windowsNames).toLowerCase();
+  const args = rest.slice(1);
+
+  if (POSIX_SHELL_EXES.has(cmd)) {
+    for (let i = 0; i < args.length; i++) {
+      const tok = args[i];
+      if (tok === "--") break;
+      if (
+        tok === "-c" ||
+        (tok.startsWith("-") && !tok.startsWith("--") && /^-[a-zA-Z]*c$/.test(tok))
+      ) {
+        if (i + 1 < args.length) return { script: args[i + 1], windowsShell: false };
+        return null;
+      }
+      if (!tok.startsWith("-")) break;
+    }
+    return null;
+  }
+
+  if (PWSH_SHELL_EXES.has(cmd)) {
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i].toLowerCase();
+      if (lower === "-c" || lower === "-command" || lower === "--command") {
+        if (i + 1 < args.length) return { script: args.slice(i + 1).join(" "), windowsShell: true };
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 function resolveMaybeRelative(baseDir, arg) {
@@ -1063,15 +1244,18 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   let hasInclude = false;
   let hasPatch = false;
   let hasInteractive = false;
-  let hasPathspec = false;
   let hasUnknownFlag = false;
+  const pathspecs = [];
 
   let idx = 0;
   const n = args.length;
   while (idx < n) {
     const tok = args[idx];
     if (tok === "--") {
-      if (args.slice(idx + 1).some(isLiteralPathspec)) hasPathspec = true;
+      for (const p of args.slice(idx + 1)) {
+        if (isLiteralPathspec(p)) pathspecs.push(p);
+        else hasUnknownFlag = true;
+      }
       break;
     }
     if (tok === "--help") {
@@ -1208,7 +1392,7 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
       continue;
     }
     if (isLiteralPathspec(tok)) {
-      hasPathspec = true;
+      pathspecs.push(tok);
     } else if (tok.includes("$") || tok.includes("`")) {
       hasUnknownFlag = true;
     }
@@ -1216,13 +1400,15 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   }
 
   const isPreview = (dryRun || statusFormat !== null || useNull) && !hasUnknownFlag;
-  const confirmedPathspec = hasPathspec && !hasShellRedirection;
-  const commitsWorktree =
-    !hasUnknownFlag &&
-    !hasPatch &&
-    !hasInteractive &&
-    (hasAll || (confirmedPathspec && !hasInclude));
-  return { readOnly: isHelp || isPreview, commitsWorktree };
+  const cleanMode = !hasUnknownFlag && !hasPatch && !hasInteractive;
+  const commitAllFlag = cleanMode && hasAll;
+  const confirmedPathspecs =
+    cleanMode && !hasAll && !hasInclude && !hasShellRedirection ? pathspecs : [];
+  return {
+    readOnly: isHelp || isPreview,
+    commitAllFlag,
+    pathspecs: confirmedPathspecs,
+  };
 }
 
 function gitAddMayForceStageIgnored(args) {
@@ -1237,8 +1423,15 @@ function gitAddMayForceStageIgnored(args) {
   return false;
 }
 
-function gitAddStagesAllTracked(args, targetDir) {
+/**
+ * Classify `git add` scope:
+ * - `"all"`: stages all tracked + untracked (`git add -A`/`--all`, or `git add .` at repo root)
+ * - `"tracked"`: stages tracked modifications/deletions only (`git add -u`/`--update`)
+ * - `"selective"`: anything else
+ */
+function classifyGitAddScope(args, targetDir) {
   let hasAllFlag = false;
+  let hasUpdateFlag = false;
   const positional = [];
   let afterDd = false;
   for (const tok of args) {
@@ -1251,47 +1444,53 @@ function gitAddStagesAllTracked(args, targetDir) {
       continue;
     }
     if (tok.startsWith("--")) {
-      if (!ADD_SAFE_LONG_FLAGS.has(tok)) return false;
-      if (tok === "--all" || tok === "--update") hasAllFlag = true;
+      if (!ADD_SAFE_LONG_FLAGS.has(tok)) return "selective";
+      if (tok === "--all") hasAllFlag = true;
+      else if (tok === "--update") hasUpdateFlag = true;
       continue;
     }
     if (tok.startsWith("-") && tok.length > 1) {
       const flags = tok.slice(1);
       for (const ch of flags) {
-        if (!ADD_SAFE_SHORT_FLAGS.has(ch)) return false;
-        if (ch === "A" || ch === "u") hasAllFlag = true;
+        if (!ADD_SAFE_SHORT_FLAGS.has(ch)) return "selective";
+        if (ch === "A") hasAllFlag = true;
+        else if (ch === "u") hasUpdateFlag = true;
       }
       continue;
     }
     positional.push(tok);
   }
-  if (hasAllFlag && positional.length === 0) return true;
+  if (hasAllFlag && positional.length === 0) return "all";
+  if (hasUpdateFlag && positional.length === 0) return "tracked";
   if (positional.length > 0 && positional.every((p) => p === "." || p === "./") && targetDir) {
     const repoRoot = tryResolveRepoRoot(targetDir);
-    return repoRoot !== null && safeRealpath(targetDir) === repoRoot;
+    if (repoRoot !== null && safeRealpath(targetDir) === repoRoot) return "all";
   }
-  return false;
+  return "selective";
 }
 
-export function findCommitInvocations(command, baseDir, { windowsShell = false } = {}) {
+export function findCommitInvocations(command, baseDir, { windowsShell = false, depth = 0 } = {}) {
+  if (depth > MAX_NESTED_SHELL_DEPTH) return [];
   const windowsNames = windowsShell || process.platform === "win32";
   const hay = windowsNames ? command.toLowerCase() : command;
-  if (!hay.includes("git") || !command.includes("commit")) return [];
+  if (!hay.includes("git") || !hay.includes("commit")) return [];
 
   const { segments, heredocBodies } = splitShellSegmentsWithOpsAndHeredocs(command, {
     windowsShell,
   });
   if (segments === null) {
     const pattern = windowsNames
-      ? /(?:^|[;&|\n]|[/\\])\s*["']?git(?:\.exe)?["']?(?:\s+\S+)*\s+commit\b/i
-      : /(?:^|[;&|\n]\s*)git(?:\s+\S+)*\s+commit\b/;
+      ? /(?:^|[;&|\n(]|[/\\])\s*["']?git(?:\.exe)?["']?(?:\s+\S+)*\s+commit\b/i
+      : /(?:^|[;&|\n(]\s*)git(?:\s+\S+)*\s+commit\b/;
     if (pattern.test(command)) {
       return [
         {
           targetDir: baseDir,
-          commitAll: false,
+          commitAllFlag: false,
+          pathspecs: [],
           precededByMutator: false,
-          precededByFullStage: false,
+          precededByAllStage: false,
+          precededByTrackedStage: false,
           precededBySelectiveStage: false,
           subArgs: [],
           heredocStdin: null,
@@ -1304,21 +1503,57 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false }
 
   const invocations = [];
   let cwd = baseDir;
+  const cwdStack = [];
   let sawMutator = false;
-  const fullStagedDirs = new Set();
+  const allStagedDirs = new Set();
+  const trackedStagedDirs = new Set();
   const selectiveStagedDirs = new Set();
 
   for (const { op: precedingOp, tokens: rawSeg } of segments) {
-    if (precedingOp !== "&&") fullStagedDirs.clear();
-    const { tokens: seg, heredocStdin } = extractSegmentHeredoc(rawSeg, heredocBodies);
-    if (segmentHasOutputRedirection(seg)) {
-      sawMutator = true;
+    if (rawSeg.length === 1 && rawSeg[0] === "(") {
+      cwdStack.push(cwd);
       continue;
     }
-    const hasInputRedir = segmentHasInputRedirection(seg);
+    if (rawSeg.length === 1 && rawSeg[0] === ")") {
+      if (cwdStack.length > 0) cwd = cwdStack.pop();
+      continue;
+    }
+
+    if (precedingOp !== "&&") {
+      allStagedDirs.clear();
+      trackedStagedDirs.clear();
+    }
+    const { tokens: noHeredocSeg, heredocStdin } = extractSegmentHeredoc(rawSeg, heredocBodies);
+    const {
+      cleanTokens: seg,
+      hasOutputRedir,
+      hasInputRedir,
+    } = stripSegmentRedirections(noHeredocSeg);
+    if (seg.length === 0) {
+      if (hasOutputRedir) sawMutator = true;
+      continue;
+    }
+
+    const nested = extractNestedShellScript(seg, { windowsNames });
+    if (nested) {
+      const inner = findCommitInvocations(nested.script, cwd, {
+        windowsShell: nested.windowsShell,
+        depth: depth + 1,
+      });
+      for (const inv of inner) {
+        invocations.push({
+          ...inv,
+          precededByMutator: inv.precededByMutator || sawMutator,
+        });
+      }
+      if (hasOutputRedir || inner.length === 0) sawMutator = true;
+      continue;
+    }
+
     const cmdName = segmentCommandName(seg, { windowsNames });
     if (cmdName === "cd" && seg.length >= 2) {
       cwd = resolveMaybeRelative(cwd, seg[1]);
+      if (hasOutputRedir) sawMutator = true;
       continue;
     }
     const { subcmd, targetDir, subArgs, usesCustomGitEnv, gitCwd } = parseGitSegment(seg, cwd, {
@@ -1329,42 +1564,52 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false }
 
     if (subcmd === "commit") {
       const parsed = parseCommitArgs(subArgs, { hasShellRedirection: hasInputRedir });
-      if (parsed.readOnly) continue;
-      invocations.push({
-        targetDir: resolvedTarget,
-        commitAll: parsed.commitsWorktree,
-        precededByMutator: sawMutator,
-        precededByFullStage: !usesCustomGitEnv && fullStagedDirs.has(resolvedTarget),
-        precededBySelectiveStage: selectiveStagedDirs.has(resolvedTarget),
-        subArgs,
-        heredocStdin,
-        commandCwd: resolvedGitCwd,
-      });
+      if (!parsed.readOnly) {
+        invocations.push({
+          targetDir: resolvedTarget,
+          commitAllFlag: parsed.commitAllFlag,
+          pathspecs: parsed.pathspecs,
+          precededByMutator: sawMutator,
+          precededByAllStage: !usesCustomGitEnv && allStagedDirs.has(resolvedTarget),
+          precededByTrackedStage: !usesCustomGitEnv && trackedStagedDirs.has(resolvedTarget),
+          precededBySelectiveStage: selectiveStagedDirs.has(resolvedTarget),
+          subArgs,
+          heredocStdin,
+          commandCwd: resolvedGitCwd,
+        });
+      }
+      if (hasOutputRedir) sawMutator = true;
       continue;
     }
     if (subcmd === "add" || subcmd === "stage") {
       if (gitAddMayForceStageIgnored(subArgs)) {
-        fullStagedDirs.delete(resolvedTarget);
+        allStagedDirs.delete(resolvedTarget);
+        trackedStagedDirs.delete(resolvedTarget);
         sawMutator = true;
         continue;
       }
-      if (
-        !usesCustomGitEnv &&
-        !hasInputRedir &&
-        precedingOp !== "||" &&
-        precedingOp !== "|" &&
-        gitAddStagesAllTracked(subArgs, resolvedTarget)
-      ) {
-        fullStagedDirs.add(resolvedTarget);
+      const scope =
+        !usesCustomGitEnv && !hasInputRedir && precedingOp !== "||" && precedingOp !== "|"
+          ? classifyGitAddScope(subArgs, resolvedTarget)
+          : "selective";
+      if (scope === "all") {
+        allStagedDirs.add(resolvedTarget);
+        trackedStagedDirs.delete(resolvedTarget);
+      } else if (scope === "tracked") {
+        allStagedDirs.delete(resolvedTarget);
+        trackedStagedDirs.add(resolvedTarget);
       } else {
-        fullStagedDirs.delete(resolvedTarget);
+        allStagedDirs.delete(resolvedTarget);
+        trackedStagedDirs.delete(resolvedTarget);
         selectiveStagedDirs.add(resolvedTarget);
       }
+      if (hasOutputRedir) sawMutator = true;
       continue;
     }
     if (
-      (subcmd && BENIGN_PRE_COMMIT_GIT.has(subcmd)) ||
-      (cmdName && BENIGN_PRE_COMMIT_CMDS.has(cmdName))
+      !hasOutputRedir &&
+      ((subcmd && BENIGN_PRE_COMMIT_GIT.has(subcmd)) ||
+        (cmdName && BENIGN_PRE_COMMIT_CMDS.has(cmdName)))
     ) {
       continue;
     }
@@ -1379,7 +1624,43 @@ function labelListContainsGateChange(rawValue) {
     .some((part) => part.trim().toLowerCase() === "gate-change");
 }
 
-export function findGateChangeLabelAttempt(command, { windowsShell = false } = {}) {
+function parseGhApiMethodAndBody(args) {
+  let method = null;
+  let hasBodyFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (tok === "-X" || tok === "--method") {
+      if (i + 1 < args.length) method = args[++i].toUpperCase();
+      continue;
+    }
+    if (tok.startsWith("--method=")) {
+      method = tok.slice("--method=".length).toUpperCase();
+      continue;
+    }
+    if (tok.startsWith("-X") && tok.length > 2) {
+      method = tok.slice(2).toUpperCase();
+      continue;
+    }
+    if (
+      tok === "-f" ||
+      tok === "-F" ||
+      tok === "--field" ||
+      tok === "--raw-field" ||
+      tok === "--input" ||
+      tok.startsWith("--field=") ||
+      tok.startsWith("--raw-field=") ||
+      tok.startsWith("--input=") ||
+      (tok.startsWith("-f") && tok.length > 2) ||
+      (tok.startsWith("-F") && tok.length > 2)
+    ) {
+      hasBodyFlag = true;
+    }
+  }
+  return { method, hasBodyFlag };
+}
+
+export function findGateChangeLabelAttempt(command, { windowsShell = false, depth = 0 } = {}) {
+  if (depth > MAX_NESTED_SHELL_DEPTH) return null;
   const lower = String(command || "").toLowerCase();
   if (!lower.includes("gate-change") || !lower.includes("gh")) return null;
   const windowsNames = windowsShell || process.platform === "win32";
@@ -1391,7 +1672,21 @@ export function findGateChangeLabelAttempt(command, { windowsShell = false } = {
     return null;
   }
 
-  for (const { tokens: seg } of segments) {
+  for (const { tokens: rawSeg } of segments) {
+    if (rawSeg.length === 1 && (rawSeg[0] === "(" || rawSeg[0] === ")")) continue;
+    const { cleanTokens: seg } = stripSegmentRedirections(rawSeg);
+    if (!seg.length) continue;
+
+    const nested = extractNestedShellScript(seg, { windowsNames });
+    if (nested) {
+      const innerHit = findGateChangeLabelAttempt(nested.script, {
+        windowsShell: nested.windowsShell,
+        depth: depth + 1,
+      });
+      if (innerHit) return innerHit;
+      continue;
+    }
+
     const { rest } = stripEnvPrefix(seg);
     if (!rest.length) continue;
     const exe = exeName(rest[0], windowsNames).toLowerCase();
@@ -1425,12 +1720,12 @@ export function findGateChangeLabelAttempt(command, { windowsShell = false } = {
         idx += 1;
       }
     } else if (sub === "api") {
-      const joined = args.slice(1).join(" ").toLowerCase();
-      if (
-        joined.includes("gate-change") &&
-        (joined.includes("label") ||
-          args.slice(1).some((f) => ["-f", "-F", "--field", "--raw-field", "--input"].includes(f)))
-      ) {
+      const apiArgs = args.slice(1);
+      const joined = apiArgs.join(" ").toLowerCase();
+      if (!joined.includes("gate-change")) continue;
+      const { method, hasBodyFlag } = parseGhApiMethodAndBody(apiArgs);
+      if (method === "GET" || method === "HEAD" || method === "DELETE") continue;
+      if (method !== null || hasBodyFlag) {
         return "`gh api` may not attach `gate-change` label";
       }
     }
@@ -1459,8 +1754,8 @@ function extractVerifyHookSubcommand(args) {
   return null;
 }
 
-function isReadonlyShellSegment(tokens, { windowsNames = false } = {}) {
-  if (!tokens.length || segmentHasOutputRedirection(tokens)) return false;
+function isReadonlyShellSegment(tokens, { windowsNames = false, hasOutputRedir = false } = {}) {
+  if (!tokens.length || hasOutputRedir) return false;
   const { rest } = stripEnvPrefix(tokens);
   if (!rest.length) return true;
 
@@ -1497,7 +1792,6 @@ function isReadonlyShellSegment(tokens, { windowsNames = false } = {}) {
     return false;
   }
   if (cmd === "npm" || cmd === "npm.cmd") {
-    // Allow `npm [--prefix <dir>] run <readonly-script>`
     let i = 0;
     while (i < args.length) {
       if (args[i] === "--prefix" || args[i] === "-C") {
@@ -1608,6 +1902,24 @@ export function sameRepoFamily(dirA, dirB) {
   const commonB = gitCommonDir(candB);
   if (commonA && commonA === commonB) return candA;
   return null;
+}
+
+function listFamilyWorktrees(repoRoot) {
+  const selfRoot = tryResolveRepoRoot(repoRoot);
+  if (!selfRoot) return [];
+  const roots = new Set([selfRoot]);
+  try {
+    const out = gitText(selfRoot, ["worktree", "list", "--porcelain"]);
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) {
+        const wtPath = line.slice("worktree ".length).trim();
+        if (wtPath && existsSync(wtPath)) roots.add(safeRealpath(wtPath));
+      }
+    }
+  } catch {
+    // fall back to selfRoot only
+  }
+  return [...roots];
 }
 
 function nearestExistingDir(targetPath) {
@@ -1777,7 +2089,7 @@ export function computeTreeDigests(repoRoot) {
   const digests = {};
   for (const rel of [...paths].sort()) {
     const target = join(repoRoot, rel);
-    const st = lstatSync(target, { throwIfNoEntry: false });
+    const st = safeLstat(target);
     if (!st) {
       digests[rel] = "DELETED";
     } else if (st.isSymbolicLink()) {
@@ -1814,19 +2126,109 @@ export function computeTreeFingerprint(repoRoot) {
   return { headSha, treeFingerprint, fp12: treeFingerprint.slice(0, 12), digests };
 }
 
-function partiallyStagedPaths(repoRoot) {
+function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
+  const wtKeys = Object.keys(wtDigests).sort();
+
+  // `git add -A` (or `git add .` at repo root) immediately followed by `&& git commit`:
+  // stages all tracked + untracked files, matching `wtDigests`.
+  if (inv.precededByAllStage) return { ok: true, reason: "" };
+
+  let untracked;
+  let unstaged;
+  let staged;
   try {
-    const staged = gitNameSet(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"], {
-      strict: true,
-    });
-    if (staged.size === 0) return [];
-    const unstaged = gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z"], {
-      strict: true,
-    });
-    return [...staged].filter((p) => unstaged.has(p)).sort();
+    untracked = [
+      ...gitNameSet(familyRoot, ["ls-files", "--others", "--exclude-standard", "-z"], {
+        strict: true,
+      }),
+    ].sort();
+    unstaged = [
+      ...gitNameSet(familyRoot, ["diff", "--no-renames", "--name-only", "-z"], { strict: true }),
+    ].sort();
+    staged = [
+      ...gitNameSet(familyRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"], {
+        strict: true,
+      }),
+    ].sort();
   } catch {
-    return null;
+    return { ok: false, reason: "could not verify committed tree parity (git diff failed)" };
   }
+
+  const fmtPreview = (list) => {
+    const preview = list.slice(0, 3).join(", ");
+    return list.length > 3 ? `${preview} (+${list.length - 3} more)` : preview;
+  };
+
+  if (inv.commitAllFlag || inv.precededByTrackedStage) {
+    if (untracked.length > 0) {
+      return {
+        ok: false,
+        reason:
+          `untracked files will not be included by tracked-only commit: ${fmtPreview(untracked)} ` +
+          "(stage them with `git add` before committing so the committed tree matches the verified working tree)",
+      };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  if (inv.pathspecs.length > 0) {
+    const cwd = inv.commandCwd || familyRoot;
+    const relSpecs = [];
+    for (const rawSpec of inv.pathspecs) {
+      const full = isAbsolute(rawSpec) ? resolve(rawSpec) : resolve(cwd, rawSpec);
+      const rel = relative(familyRoot, full).replaceAll("\\", "/");
+      if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+        return {
+          ok: false,
+          reason: `commit pathspec ${JSON.stringify(rawSpec)} resolves outside the repository`,
+        };
+      }
+      relSpecs.push(rel === "." ? "" : rel.replace(/\/+$/, ""));
+    }
+    const covers = (p) =>
+      relSpecs.some((spec) => spec === "" || p === spec || p.startsWith(spec + "/"));
+    const uncovered = wtKeys.filter((p) => !covers(p));
+    if (uncovered.length > 0) {
+      return {
+        ok: false,
+        reason:
+          `pathspec commit omits verified working-tree changes: ${fmtPreview(uncovered)} ` +
+          "(commit the entire verified change set together)",
+      };
+    }
+    if (untracked.length > 0) {
+      return {
+        ok: false,
+        reason: `untracked files are not staged for pathspec commit: ${fmtPreview(untracked)}`,
+      };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  // Default index-only `git commit`: index must match verified working tree completely.
+  if (unstaged.length > 0) {
+    return {
+      ok: false,
+      reason:
+        `staged index differs from verified working tree (unstaged edits: ${fmtPreview(unstaged)}) ` +
+        "(stage all tested files before committing)",
+    };
+  }
+  if (untracked.length > 0) {
+    return {
+      ok: false,
+      reason:
+        `verified working tree contains untracked files omitted from staged index: ${fmtPreview(untracked)} ` +
+        "(stage or remove them before committing)",
+    };
+  }
+  if (wtKeys.length > 0 && staged.length === 0) {
+    return {
+      ok: false,
+      reason: "staged index is empty while working tree has verified changes",
+    };
+  }
+  return { ok: true, reason: "" };
 }
 
 export function writeStamp(
@@ -1834,7 +2236,8 @@ export function writeStamp(
   {
     tier = "full",
     allowGateChange = false,
-    stages = ["check"],
+    stages = null,
+    skippedTests = 0,
     expectedHeadSha = null,
     expectedFingerprint = null,
   } = {},
@@ -1846,24 +2249,24 @@ export function writeStamp(
   if (expectedHeadSha !== null && headSha !== expectedHeadSha) return null;
   if (expectedFingerprint !== null && treeFingerprint !== expectedFingerprint) return null;
 
+  const effectiveStages =
+    Array.isArray(stages) && stages.length > 0 ? [...stages] : [...REQUIRED_STAGES[tier]];
   const payload = {
     head_sha: headSha,
     tree_fingerprint: treeFingerprint,
     tier,
     allow_gate_change: Boolean(allowGateChange),
-    stages: [...stages],
+    stages: effectiveStages,
+    skipped_tests: Number.isInteger(skippedTests) && skippedTests >= 0 ? skippedTests : 0,
     created_at: utcNowIso(),
   };
   atomicWriteText(join(repoRoot, STAMP_REL), JSON.stringify(payload, null, 2) + "\n");
   return payload;
 }
 
-export function verifyStamp(
-  repoRoot,
-  { checkStagedParity = true, snapshot = null, requireFull = false } = {},
-) {
+export function verifyStamp(repoRoot, { snapshot = null, requireFull = false } = {}) {
   const stampPath = join(repoRoot, STAMP_REL);
-  const st = lstatSync(stampPath, { throwIfNoEntry: false });
+  const st = safeLstat(stampPath);
   if (!st) {
     return {
       ok: false,
@@ -1885,6 +2288,21 @@ export function verifyStamp(
   }
   if (data.tier !== "full" && data.tier !== "docs") {
     return { ok: false, reason: "verification stamp has invalid tier", stamp: null };
+  }
+
+  const requiredStages = REQUIRED_STAGES[data.tier];
+  if (
+    !Array.isArray(data.stages) ||
+    !requiredStages.every((stageName) => data.stages.includes(stageName))
+  ) {
+    const missing = requiredStages.filter(
+      (stageName) => !Array.isArray(data.stages) || !data.stages.includes(stageName),
+    );
+    return {
+      ok: false,
+      reason: `verification stamp is missing required ${data.tier}-tier stages: ${missing.join(", ")}`,
+      stamp: data,
+    };
   }
 
   const snap = snapshot ?? computeTreeFingerprint(repoRoot);
@@ -1909,27 +2327,6 @@ export function verifyStamp(
         "verification stamp tier is `docs`, which cannot verify non-doc changes (run `node scripts/verify-check.mjs`)",
       stamp: data,
     };
-  }
-  if (checkStagedParity) {
-    const partial = partiallyStagedPaths(repoRoot);
-    if (partial === null) {
-      return {
-        ok: false,
-        reason: "could not verify staged index parity (git diff failed)",
-        stamp: data,
-      };
-    }
-    if (partial.length > 0) {
-      const preview = partial.slice(0, 3).join(", ");
-      const suffix = partial.length > 3 ? ` (+${partial.length - 3} more)` : "";
-      return {
-        ok: false,
-        reason:
-          `staged index differs from verified working tree for: ${preview}${suffix} ` +
-          "(stage the tested files in a separate command before committing)",
-        stamp: data,
-      };
-    }
   }
   return { ok: true, reason: "verified", stamp: data };
 }
@@ -1961,7 +2358,7 @@ function defaultSessionState(sessionId, client = "unknown") {
 }
 
 function loadSessionFile(filePath) {
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  const st = safeLstat(filePath);
   if (!st || st.isSymbolicLink() || !st.isFile()) return null;
   let raw;
   try {
@@ -2017,8 +2414,9 @@ function saveSession(repoRoot, session) {
       sessionFilePath(repoRoot, session.session_id),
       JSON.stringify(payload, null, 2) + "\n",
     );
+    return true;
   } catch {
-    // best effort
+    return false;
   }
 }
 
@@ -2172,7 +2570,7 @@ export function loadChecksConfig(repoRoot, baseSha) {
   }
 
   let wtSpecs = [];
-  const wtStat = lstatSync(wtPath, { throwIfNoEntry: false });
+  const wtStat = safeLstat(wtPath);
   if (wtStat) {
     if (wtStat.isSymbolicLink() || !wtStat.isFile()) {
       throw new Error(`${wtRel} must be a regular file, not a symlink`);
@@ -2213,7 +2611,7 @@ export function loadChecksConfig(repoRoot, baseSha) {
 function readTextAtRef(repoRoot, relPath, ref) {
   if (ref === null || ref === undefined) {
     const target = join(repoRoot, relPath);
-    const st = lstatSync(target, { throwIfNoEntry: false });
+    const st = safeLstat(target);
     if (!st || !st.isFile()) return null;
     try {
       return readFileSync(target, "utf8");
@@ -2236,8 +2634,9 @@ export function detectGateTouches(changedPaths) {
 }
 
 /**
- * Scan a JS/TS test file line-by-line for skip/only/todo markers outside comments,
- * attributing `// verify: allow-skip - <reason>` on the same or immediately preceding line.
+ * Scan a JS/TS test file line-by-line for skip/only/todo markers outside comments
+ * and string literals, attributing `// verify: allow-skip - <reason>` on the same
+ * or immediately preceding line. `.only` markers are never excused by allow-skip.
  */
 function scanJsTestSkips(relPath, source) {
   const lines = source.split(/\r?\n/);
@@ -2314,7 +2713,6 @@ function scanJsTestSkips(relPath, source) {
 
     const codeTrimmed = code.trim();
     if (!codeTrimmed) {
-      // Standalone comment line can annotate the immediately following test line.
       pendingPrevAllowReason = sameLineReason;
       continue;
     }
@@ -2325,77 +2723,137 @@ function scanJsTestSkips(relPath, source) {
     SKIP_MARKER_RE.lastIndex = 0;
     let m;
     while ((m = SKIP_MARKER_RE.exec(code)) !== null) {
+      const kind = m[0];
+      const isOnly = kind.endsWith(".only");
       findings.push({
         path: relPath,
         line: lineNo,
-        kind: m[0],
-        allowReason: effectiveReason,
+        kind,
+        allowReason: isOnly ? null : effectiveReason,
       });
     }
   }
   return findings;
 }
 
+function collectTestRenames(repoRoot, baseSha, headRef = null) {
+  if (baseSha === "UNBORN") return [];
+  const diffRange = headRef ? `${baseSha}...${headRef}` : baseSha;
+  let raw;
+  try {
+    raw = gitText(repoRoot, ["diff", "--name-status", "-M", "-z", diffRange]);
+  } catch {
+    return [];
+  }
+  const renames = [];
+  const fields = raw.split("\0");
+  for (let i = 0; i < fields.length && fields[i]; i += 1) {
+    const status = fields[i];
+    const source = fields[++i];
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const dest = fields[++i];
+      if (status.startsWith("R") && source && dest) {
+        renames.push({ oldPath: source, newPath: dest });
+      }
+    }
+  }
+  return renames;
+}
+
+function compareTestSources({ relPath, baseSrc, curSrc, violations, newAllowSkips }) {
+  if (baseSrc !== null && curSrc === null) {
+    violations.push({
+      path: relPath,
+      line: 1,
+      kind: "test-file-deleted",
+      allowReason: null,
+    });
+    return;
+  }
+  if (curSrc === null) return;
+
+  if (baseSrc !== null) {
+    const baseAssertions = countAssertions(baseSrc);
+    const curAssertions = countAssertions(curSrc);
+    if (curAssertions < baseAssertions) {
+      violations.push({
+        path: relPath,
+        line: 1,
+        kind: `test-assertions-removed (${baseAssertions} -> ${curAssertions})`,
+        allowReason: null,
+      });
+    }
+  }
+
+  const baseFindings = baseSrc !== null ? scanJsTestSkips(relPath, baseSrc) : [];
+  const curFindings = scanJsTestSkips(relPath, curSrc);
+
+  const baseUnannotated = new Map();
+  const baseAnnotated = new Map();
+  for (const f of baseFindings) {
+    const targetMap = f.allowReason === null ? baseUnannotated : baseAnnotated;
+    targetMap.set(f.kind, (targetMap.get(f.kind) || 0) + 1);
+  }
+
+  const seenUnannotated = new Map();
+  const seenAnnotated = new Map();
+  for (const f of curFindings) {
+    if (f.kind.endsWith(".only")) {
+      // `.only` is ALWAYS an unconditional violation (never excused by allow-skip or base).
+      const nextCount = (seenUnannotated.get(f.kind) || 0) + 1;
+      seenUnannotated.set(f.kind, nextCount);
+      if (nextCount > (baseUnannotated.get(f.kind) || 0)) {
+        violations.push(f);
+      }
+      continue;
+    }
+    if (f.allowReason === null) {
+      const nextCount = (seenUnannotated.get(f.kind) || 0) + 1;
+      seenUnannotated.set(f.kind, nextCount);
+      if (nextCount > (baseUnannotated.get(f.kind) || 0)) {
+        violations.push(f);
+      }
+    } else {
+      const nextCount = (seenAnnotated.get(f.kind) || 0) + 1;
+      seenAnnotated.set(f.kind, nextCount);
+      if (nextCount > (baseAnnotated.get(f.kind) || 0)) {
+        newAllowSkips.push(f);
+      }
+    }
+  }
+}
+
 export function scanTestIntegrity(repoRoot, baseSha, changedPaths, { headRef = null } = {}) {
   const violations = [];
   const newAllowSkips = [];
+  const handledPaths = new Set();
 
-  for (const rel of changedPaths) {
-    if (!TEST_FILE_RE.test(rel)) continue;
-    const baseSrc = readTextAtRef(repoRoot, rel, baseSha);
-    const curSrc = readTextAtRef(repoRoot, rel, headRef);
-
-    // Brand-new test file (no base) cannot weaken existing tests.
-    if (baseSrc === null) continue;
-
-    if (curSrc === null) {
+  // Preserve test rename pairs (`R*` oldPath -> newPath) so renamed tests compare
+  // base(oldPath) vs head(newPath) rather than falsely flagging oldPath as deleted.
+  const renames = collectTestRenames(repoRoot, baseSha, headRef);
+  for (const { oldPath, newPath } of renames) {
+    if (!TEST_FILE_RE.test(oldPath)) continue;
+    handledPaths.add(oldPath);
+    handledPaths.add(newPath);
+    if (!TEST_FILE_RE.test(newPath)) {
       violations.push({
-        path: rel,
+        path: oldPath,
         line: 1,
         kind: "test-file-deleted",
         allowReason: null,
       });
       continue;
     }
+    const baseSrc = readTextAtRef(repoRoot, oldPath, baseSha);
+    const curSrc = readTextAtRef(repoRoot, newPath, headRef);
+    compareTestSources({ relPath: newPath, baseSrc, curSrc, violations, newAllowSkips });
+  }
 
-    const baseAssertions = countAssertions(baseSrc);
-    const curAssertions = countAssertions(curSrc);
-    if (curAssertions < baseAssertions) {
-      violations.push({
-        path: rel,
-        line: 1,
-        kind: `test-assertions-removed (${baseAssertions} -> ${curAssertions})`,
-        allowReason: null,
-      });
-    }
-
-    const baseFindings = scanJsTestSkips(rel, baseSrc);
-    const curFindings = scanJsTestSkips(rel, curSrc);
-
-    const baseUnannotated = new Map();
-    const baseAnnotated = new Map();
-    for (const f of baseFindings) {
-      const targetMap = f.allowReason === null ? baseUnannotated : baseAnnotated;
-      targetMap.set(f.kind, (targetMap.get(f.kind) || 0) + 1);
-    }
-
-    const seenUnannotated = new Map();
-    const seenAnnotated = new Map();
-    for (const f of curFindings) {
-      if (f.allowReason === null) {
-        const nextCount = (seenUnannotated.get(f.kind) || 0) + 1;
-        seenUnannotated.set(f.kind, nextCount);
-        if (nextCount > (baseUnannotated.get(f.kind) || 0)) {
-          violations.push(f);
-        }
-      } else {
-        const nextCount = (seenAnnotated.get(f.kind) || 0) + 1;
-        seenAnnotated.set(f.kind, nextCount);
-        if (nextCount > (baseAnnotated.get(f.kind) || 0)) {
-          newAllowSkips.push(f);
-        }
-      }
-    }
+  for (const rel of changedPaths) {
+    if (handledPaths.has(rel) || !TEST_FILE_RE.test(rel)) continue;
+    const baseSrc = readTextAtRef(repoRoot, rel, baseSha);
+    const curSrc = readTextAtRef(repoRoot, rel, headRef);
+    compareTestSources({ relPath: rel, baseSrc, curSrc, violations, newAllowSkips });
   }
 
   return { violations, newAllowSkips };
@@ -2478,7 +2936,7 @@ function isNonemptyExplanation(value) {
   const norm = String(value || "")
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "");
+    .replace(/[^\p{L}\p{N}]+/gu, "");
   return Boolean(norm) && !["none", "na", "null", "todo", "tbd"].includes(norm);
 }
 
@@ -2569,7 +3027,7 @@ function validateProofPath(repoRoot, rawPath, fp12) {
   let cur = repoRoot;
   for (const part of parts) {
     cur = join(cur, part);
-    const st = lstatSync(cur, { throwIfNoEntry: false });
+    const st = safeLstat(cur);
     if (st && st.isSymbolicLink()) {
       return { ok: false, reason: `proof path ${JSON.stringify(rawPath)} must not use symlinks` };
     }
@@ -2585,7 +3043,7 @@ function validateProofPath(repoRoot, rawPath, fp12) {
   }
 
   const target = join(repoRoot, ...parts);
-  const st = lstatSync(target, { throwIfNoEntry: false });
+  const st = safeLstat(target);
   if (!st || !st.isFile()) {
     return { ok: false, reason: `proof file ${JSON.stringify(rawPath)} does not exist` };
   }
@@ -2595,9 +3053,30 @@ function validateProofPath(repoRoot, rawPath, fp12) {
   return { ok: true, reason: "" };
 }
 
+function classifyTouchedRuntimeLayers(changedPaths) {
+  const layers = new Set();
+  for (const raw of changedPaths) {
+    const p = normalizeRel(raw);
+    if (!p) continue;
+    if (RUNTIME_CORE_PATTERNS.some((pat) => matchesGlob(p, pat))) {
+      layers.add("core");
+      continue;
+    }
+    if (TEST_FILE_RE.test(p)) continue;
+    if (RUNTIME_UI_PATTERNS.some((pat) => matchesGlob(p, pat))) {
+      layers.add("ui");
+      continue;
+    }
+    if (RUNTIME_SERVER_PATTERNS.some((pat) => matchesGlob(p, pat))) {
+      layers.add("server");
+    }
+  }
+  return layers;
+}
+
 export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot = null } = {}) {
   const evPath = join(repoRoot, EVIDENCE_REL);
-  const st = lstatSync(evPath, { throwIfNoEntry: false });
+  const st = safeLstat(evPath);
   if (st && st.isSymbolicLink()) {
     return { ok: false, reason: ".verify/evidence.md must not be a symlink", meta: {} };
   }
@@ -2652,9 +3131,8 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     };
   }
 
-  // Validate stamp matches current tree and tier eligibility (`full` required for non-doc diffs).
+  // Validate stamp matches current tree, required stages, and tier eligibility.
   const stampCheck = verifyStamp(repoRoot, {
-    checkStagedParity: false,
     snapshot: snap,
     requireFull: !report.docsOnly,
   });
@@ -2691,6 +3169,32 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
   if (!notChecked) {
     return { ok: false, reason: ".verify/evidence.md missing NOT-CHECKED field", meta: {} };
   }
+
+  const stampSkipped = Number(stampCheck.stamp?.skipped_tests || 0);
+  const testsMentionsNonZeroSkip = /\b[1-9]\d*\s+skipped\b/i.test(testsVal);
+  if (stampSkipped > 0) {
+    if (/\b0\s+skipped\b/i.test(testsVal)) {
+      return {
+        ok: false,
+        reason: `.verify/evidence.md TESTS claims 0 skipped, but verification stamp recorded ${stampSkipped} runtime skipped test(s)`,
+        meta: {},
+      };
+    }
+    if (!isNonemptyExplanation(notChecked)) {
+      return {
+        ok: false,
+        reason: `.verify/evidence.md NOT-CHECKED must disclose the ${stampSkipped} runtime skipped test(s) recorded by verify-check`,
+        meta: {},
+      };
+    }
+  } else if (testsMentionsNonZeroSkip && !isNonemptyExplanation(notChecked)) {
+    return {
+      ok: false,
+      reason: ".verify/evidence.md NOT-CHECKED must explain skipped tests reported in TESTS",
+      meta: {},
+    };
+  }
+
   if (report.newAllowSkips.length > 0) {
     if (!isNonemptyExplanation(notChecked)) {
       return {
@@ -2765,6 +3269,38 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
     if (!res.ok) return { ok: false, reason: res.reason, meta: {} };
   }
 
+  const touchedLayers = classifyTouchedRuntimeLayers(report.changedPaths);
+  if (touchedLayers.has("ui")) {
+    const imageProofs = proofCandidates.filter((p) => IMAGE_PROOF_EXT_RE.test(p));
+    if (imageProofs.length < 2) {
+      return {
+        ok: false,
+        reason:
+          `.verify/evidence.md E2E must cite at least 2 screenshot proof images (.png/.jpg/.jpeg/.webp, light + dark themes) ` +
+          `under .verify/proof/${report.fp12}/ for UI runtime changes`,
+        meta: {},
+      };
+    }
+  }
+  if (touchedLayers.size >= 2) {
+    const nonImageProofs = proofCandidates.filter((p) => !IMAGE_PROOF_EXT_RE.test(p));
+    const nonUiLayerCount = touchedLayers.size - (touchedLayers.has("ui") ? 1 : 0);
+    const hasDistinctPerLayer =
+      proofCandidates.length >= touchedLayers.size && nonImageProofs.length >= nonUiLayerCount;
+    const missingMarkers = [...touchedLayers].filter(
+      (layer) => !LAYER_MARKER_RE[layer].test(e2eRaw),
+    );
+    if (!hasDistinctPerLayer && missingMarkers.length > 0) {
+      return {
+        ok: false,
+        reason:
+          `.verify/evidence.md E2E must cover all touched runtime layers (${[...touchedLayers].join(", ")}) ` +
+          `with distinct proof files or explicit layer markers (missing: ${missingMarkers.join(", ")})`,
+        meta: {},
+      };
+    }
+  }
+
   const verifiedBy = (fields["VERIFIED-BY"] || "").trim().replace(/^`|`$/g, "");
   const expectedSuffix = `,fp:${report.fp12}`;
   if (
@@ -2796,8 +3332,8 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
 export function verifyStopBlocked(repoRoot, { snapshot = null } = {}) {
   const evPath = join(repoRoot, EVIDENCE_REL);
   const nhPath = join(repoRoot, NEEDS_HUMAN_REL);
-  const evSt = lstatSync(evPath, { throwIfNoEntry: false });
-  const nhSt = lstatSync(nhPath, { throwIfNoEntry: false });
+  const evSt = safeLstat(evPath);
+  const nhSt = safeLstat(nhPath);
   if (!evSt || evSt.isSymbolicLink() || !evSt.isFile()) {
     return { ok: false, reason: "missing .verify/evidence.md" };
   }
@@ -2898,7 +3434,7 @@ function readMessageFile(fileArg, cwd, heredocStdin, flagLabel) {
     return { value: heredocStdin, error: "" };
   }
   const resolved = isAbsolute(fileArg) ? fileArg : join(cwd, fileArg);
-  const st = lstatSync(resolved, { throwIfNoEntry: false });
+  const st = safeLstat(resolved);
   if (!st || !st.isFile()) {
     return { value: null, error: `commit message file ${JSON.stringify(fileArg)} not readable` };
   }
@@ -3140,6 +3676,12 @@ function verifiedByValues(trailers) {
     .map(([, v]) => v.trim());
 }
 
+function resolveCommitWindowsShell(windowsShell, command) {
+  if (typeof windowsShell === "boolean") return windowsShell;
+  if (command.includes("`r`n") || command.includes("`n")) return true;
+  return process.platform === "win32";
+}
+
 // ---- commit gate evaluation ----------------------------------------------
 
 export function evaluateCommitGate(
@@ -3155,12 +3697,12 @@ export function evaluateCommitGate(
   },
 ) {
   const effectiveMode = resolveMode(mode);
-  const shellModes = windowsShell === null ? [false, true] : [Boolean(windowsShell)];
+  const labelShellModes = windowsShell === null ? [false, true] : [Boolean(windowsShell)];
 
   // Mechanical block on Agent self-attaching `gate-change` PR label:
   // ALWAYS blocked (even in `observe` mode; only `off` disables the hook).
   if (effectiveMode !== "off") {
-    for (const useWin of shellModes) {
+    for (const useWin of labelShellModes) {
       const labelErr = findGateChangeLabelAttempt(command, { windowsShell: useWin });
       if (labelErr !== null) {
         appendGateLog(repoRoot, {
@@ -3171,7 +3713,6 @@ export function evaluateCommitGate(
           client,
           would_block: true,
           reason: labelErr,
-          command_preview: command.slice(0, 160),
         });
         return {
           allowed: false,
@@ -3189,17 +3730,8 @@ export function evaluateCommitGate(
   }
 
   const baseCwd = cwdKnown ? resolve(commandCwd || repoRoot) : ".";
-  const invocations = [];
-  const seenKeys = new Set();
-  for (const useWin of shellModes) {
-    for (const inv of findCommitInvocations(command, baseCwd, { windowsShell: useWin })) {
-      const key = JSON.stringify([inv.targetDir, inv.commitAll, inv.subArgs]);
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        invocations.push(inv);
-      }
-    }
-  }
+  const commitWinShell = resolveCommitWindowsShell(windowsShell, command);
+  const invocations = findCommitInvocations(command, baseCwd, { windowsShell: commitWinShell });
   if (invocations.length === 0) {
     return { allowed: true, exitCode: 0, message: "" };
   }
@@ -3238,21 +3770,6 @@ export function evaluateCommitGate(
     } = extractCommitMessage(familyRoot, inv.subArgs, inv.heredocStdin, {
       commandCwd: inv.commandCwd,
     });
-
-    const skipReason = extractSkipReason(msgText ?? command);
-    if (skipReason !== null) {
-      sawBypassReason = skipReason;
-      appendGateLog(familyRoot, {
-        timestamp: utcNowIso(),
-        event: "commit-bypass",
-        mode: effectiveMode,
-        session_id: sessionId,
-        client,
-        would_block: false,
-        skip_reason: skipReason,
-      });
-      continue;
-    }
 
     let trailers = null;
     if (msgText !== null) {
@@ -3293,10 +3810,16 @@ export function evaluateCommitGate(
       continue;
     }
 
-    const checkStaged = !(inv.commitAll || inv.precededByFullStage);
-    const stampRes = verifyStamp(familyRoot, { checkStagedParity: checkStaged });
+    const snap = computeTreeFingerprint(familyRoot);
+    const stampRes = verifyStamp(familyRoot, { snapshot: snap });
     if (!stampRes.ok) {
-      let reason = stampRes.reason;
+      failures.push({ root: familyRoot, reason: stampRes.reason });
+      continue;
+    }
+
+    const parityRes = verifyCommitTreeParity(familyRoot, inv, snap.digests);
+    if (!parityRes.ok) {
+      let reason = parityRes.reason;
       if (inv.precededBySelectiveStage && reason.includes("staged index differs")) {
         reason +=
           "; run `git add` in a separate command before `git commit` so staged parity can be verified after staging";
@@ -3305,7 +3828,7 @@ export function evaluateCommitGate(
       continue;
     }
 
-    const evRes = verifyEvidenceDetailed(familyRoot);
+    const evRes = verifyEvidenceDetailed(familyRoot, { snapshot: snap });
     if (!evRes.ok) {
       failures.push({ root: familyRoot, reason: evRes.reason });
       continue;
@@ -3375,7 +3898,6 @@ export function evaluateCommitGate(
     target_repo: targetRoot,
     would_block: true,
     reason,
-    command_preview: command.slice(0, 160),
   };
 
   if (effectiveMode === "observe") {
@@ -3386,36 +3908,21 @@ export function evaluateCommitGate(
       message:
         `[verify-gate:observe] would block commit: ${reason}. ` +
         "Run `node scripts/verify-check.mjs` and `dikw-web-verify` before committing " +
-        "(or add `Verified-by: none - <reason>` / `[skip-verify: <reason>]`).",
+        "(or include a `Verified-by: none - <reason>` trailer).",
     };
   }
 
   const sess = loadSession(stateRoot, sessionId, client);
-  const priorBlocks = sess.commit_blocks;
-  if (priorBlocks >= MAX_SESSION_BLOCKS) {
-    sess.commit_blocks = 0;
-    saveSession(stateRoot, sess);
-    entry.escape_hatch = true;
-    appendGateLog(stateRoot, entry);
-    return {
-      allowed: true,
-      exitCode: 0,
-      message:
-        `[verify-gate:enforce] escape hatch activated after ${priorBlocks} prior blocks in ` +
-        `session ${JSON.stringify(sessionId)}; allowing commit through (${reason}).`,
-    };
-  }
-
-  sess.commit_blocks = priorBlocks + 1;
+  sess.commit_blocks += 1;
   saveSession(stateRoot, sess);
-  appendGateLog(stateRoot, entry);
+  appendGateLog(stateRoot, { ...entry, commit_blocks: sess.commit_blocks });
   return {
     allowed: false,
     exitCode: 2,
     message:
-      `[verify-gate:enforce] commit blocked (${priorBlocks + 1}/${MAX_SESSION_BLOCKS}): ` +
-      `${reason}. Run \`node scripts/verify-check.mjs\` and \`dikw-web-verify\` first, ` +
-      "or include `Verified-by: none - <reason>` / `[skip-verify: <reason>]`.",
+      `[verify-gate:enforce] commit blocked: ${reason}. ` +
+      "Run `node scripts/verify-check.mjs` and `dikw-web-verify` first, " +
+      "or include an explicit `Verified-by: none - <reason>` trailer.",
   };
 }
 
@@ -3434,10 +3941,46 @@ function ensureSessionBaseline(targetRoot, session, client) {
   }
 }
 
+function collectCandidateRootsFromSegment(seg, redirTargets, cwd, repoRoot) {
+  const roots = new Set();
+  const tryAdd = (rawPath) => {
+    if (!rawPath || typeof rawPath !== "string") return;
+    const candidate = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
+    const existing = nearestExistingDir(candidate);
+    if (!existing) return;
+    const fam = sameRepoFamily(existing, repoRoot);
+    if (fam) roots.add(fam);
+  };
+
+  for (const t of redirTargets) tryAdd(t);
+
+  for (let i = 0; i < seg.length; i++) {
+    const tok = seg[i];
+    if ((tok === "--prefix" || tok === "-C") && i + 1 < seg.length) {
+      tryAdd(seg[i + 1]);
+      continue;
+    }
+    if (tok.startsWith("--prefix=")) {
+      tryAdd(tok.slice("--prefix=".length));
+      continue;
+    }
+    if (
+      (tok.includes("/") || tok.includes("\\")) &&
+      !tok.startsWith("http://") &&
+      !tok.startsWith("https://") &&
+      !tok.startsWith("-")
+    ) {
+      tryAdd(tok);
+    }
+  }
+  return roots;
+}
+
 function tagShellCommandAttribution(
   repoRoot,
-  { command, commandCwd, sessionId, client, windowsShell = false },
+  { command, commandCwd, sessionId, client, windowsShell = false, depth = 0 },
 ) {
+  if (depth > MAX_NESTED_SHELL_DEPTH) return;
   const windowsNames = windowsShell || process.platform === "win32";
   const { segments } = splitShellSegmentsWithOpsAndHeredocs(command, { windowsShell });
   if (segments === null) {
@@ -3452,8 +3995,48 @@ function tagShellCommandAttribution(
   }
 
   let cwd = commandCwd;
+  const cwdStack = [];
   const rootMutator = new Map();
-  for (const { tokens: seg } of segments) {
+
+  for (const { tokens: rawSeg } of segments) {
+    if (rawSeg.length === 1 && rawSeg[0] === "(") {
+      cwdStack.push(cwd);
+      continue;
+    }
+    if (rawSeg.length === 1 && rawSeg[0] === ")") {
+      if (cwdStack.length > 0) cwd = cwdStack.pop();
+      continue;
+    }
+    const { cleanTokens: seg, hasOutputRedir, redirTargets } = stripSegmentRedirections(rawSeg);
+    if (seg.length === 0) {
+      if (hasOutputRedir) {
+        const directFam = sameRepoFamily(cwd, repoRoot);
+        if (directFam) rootMutator.set(directFam, true);
+        for (const r of collectCandidateRootsFromSegment([], redirTargets, cwd, repoRoot)) {
+          rootMutator.set(r, true);
+        }
+      }
+      continue;
+    }
+
+    const nested = extractNestedShellScript(seg, { windowsNames });
+    if (nested) {
+      tagShellCommandAttribution(repoRoot, {
+        command: nested.script,
+        commandCwd: cwd,
+        sessionId,
+        client,
+        windowsShell: nested.windowsShell,
+        depth: depth + 1,
+      });
+      if (hasOutputRedir) {
+        for (const r of collectCandidateRootsFromSegment(seg, redirTargets, cwd, repoRoot)) {
+          rootMutator.set(r, true);
+        }
+      }
+      continue;
+    }
+
     const cmdName = segmentCommandName(seg, { windowsNames });
     if (cmdName === "cd" && seg.length >= 2) {
       cwd = resolveMaybeRelative(cwd, seg[1]);
@@ -3461,10 +4044,17 @@ function tagShellCommandAttribution(
     }
     const { subcmd, targetDir } = parseGitSegment(seg, cwd, { windowsNames });
     const effDir = subcmd !== null ? targetDir : cwd;
-    const familyRoot = sameRepoFamily(effDir, repoRoot);
-    if (!familyRoot) continue;
-    const isMutator = !isReadonlyShellSegment(seg, { windowsNames });
-    rootMutator.set(familyRoot, Boolean(rootMutator.get(familyRoot)) || isMutator);
+    const isMutator = !isReadonlyShellSegment(seg, { windowsNames, hasOutputRedir });
+
+    const directFamily = sameRepoFamily(effDir, repoRoot);
+    if (directFamily) {
+      rootMutator.set(directFamily, Boolean(rootMutator.get(directFamily)) || isMutator);
+    }
+    if (isMutator) {
+      for (const extraRoot of collectCandidateRootsFromSegment(seg, redirTargets, cwd, repoRoot)) {
+        rootMutator.set(extraRoot, true);
+      }
+    }
   }
 
   for (const [familyRoot, isMutator] of rootMutator.entries()) {
@@ -3564,23 +4154,28 @@ function handleSessionStart(repoRoot, client) {
         // ignore invalid stdin JSON
       }
     }
-    const targetRoot = resolveHookTargetRoot(repoRoot, payload);
-    if (!targetRoot) return 0;
+    const selfRoot = tryResolveRepoRoot(repoRoot);
+    const cwdRoot = resolveHookTargetRoot(repoRoot, payload);
+    const rootsToInit = [...new Set([cwdRoot, selfRoot].filter(Boolean))];
+    if (rootsToInit.length === 0) return 0;
 
     const rawSid =
       client === "antigravity" ? payload.conversationId || payload.session_id : payload.session_id;
     const sessionId = String(rawSid || "default");
-    const { headSha, digests } = computeTreeDigests(targetRoot);
-    const sess = loadSession(targetRoot, sessionId, client);
-    sess.client = client;
-    sess.has_baseline = true;
-    sess.baseline_head_sha = headSha;
-    sess.baseline_digests = digests;
-    sess.baseline_created_at = utcNowIso();
-    sess.touched_paths = [];
-    sess.ran_shell_mutator = false;
-    sess.stop_blocks = 0;
-    saveSession(targetRoot, sess);
+
+    for (const targetRoot of rootsToInit) {
+      const { headSha, digests } = computeTreeDigests(targetRoot);
+      const sess = loadSession(targetRoot, sessionId, client);
+      sess.client = client;
+      sess.has_baseline = true;
+      sess.baseline_head_sha = headSha;
+      sess.baseline_digests = digests;
+      sess.baseline_created_at = utcNowIso();
+      sess.touched_paths = [];
+      sess.ran_shell_mutator = false;
+      sess.stop_blocks = 0;
+      saveSession(targetRoot, sess);
+    }
     return 0;
   } catch (err) {
     process.stderr.write(`verify-hook: ${client}-session-start failed: ${err.message}\n`);
@@ -3667,7 +4262,7 @@ function handlePretool(repoRoot, mode, client) {
         .toLowerCase();
       windowsShell = !["bash", "sh", "zsh"].includes(stem);
     } else {
-      windowsShell = client === "antigravity" ? true : null;
+      windowsShell = true;
     }
   }
 
@@ -3759,41 +4354,10 @@ function refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigest
   sess.touched_paths = [];
   sess.ran_shell_mutator = false;
   sess.stop_blocks = 0;
-  saveSession(targetRoot, sess);
+  return saveSession(targetRoot, sess);
 }
 
-function handleStopInner(repoRoot, mode, client) {
-  const effectiveMode = resolveMode(mode);
-  if (effectiveMode === "off") return stopAllow(client);
-
-  const raw = readStdinSafe();
-  let payload = {};
-  if (raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed;
-    } catch {
-      return stopAllow(client);
-    }
-  }
-
-  if (client === "antigravity") {
-    const term = payload.terminationReason;
-    if (term !== undefined && term !== null && term !== "NO_TOOL_CALL") {
-      return stopAllow(client);
-    }
-    if (payload.fullyIdle === false) return stopAllow(client);
-  } else if (client === "claude" && payload.agent_type === "reviewer") {
-    return stopAllow(client);
-  }
-
-  const targetRoot = resolveHookTargetRoot(repoRoot, payload);
-  if (!targetRoot) return stopAllow(client);
-
-  const rawSid =
-    client === "antigravity" ? payload.conversationId || payload.session_id : payload.session_id;
-  const sessionId = String(rawSid || "default");
-
+function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId, payload }) {
   const { headSha, digests: currentDigests } = computeTreeDigests(targetRoot);
   const currentFp = fingerprintFromDigests(headSha, currentDigests);
   const snapshot = { headSha, treeFingerprint: currentFp, fp12: currentFp.slice(0, 12) };
@@ -3803,7 +4367,7 @@ function handleStopInner(repoRoot, mode, client) {
   // refresh baseline atomically and allow stop immediately.
   if (Object.keys(currentDigests).length === 0) {
     refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-    return stopAllow(client);
+    return { blocked: false, reason: "" };
   }
 
   const others = loadActiveOtherSessions(targetRoot, sessionId);
@@ -3850,7 +4414,7 @@ function handleStopInner(repoRoot, mode, client) {
 
   if (effectiveDelta.size === 0) {
     refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-    return stopAllow(client);
+    return { blocked: false, reason: "" };
   }
 
   // New user turn resets stop_blocks counter.
@@ -3859,7 +4423,7 @@ function handleStopInner(repoRoot, mode, client) {
     sess.stop_blocks = 0;
   }
 
-  let stampRes = verifyStamp(targetRoot, { checkStagedParity: false, snapshot });
+  let stampRes = verifyStamp(targetRoot, { snapshot });
   const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
   if (stampRes.ok && evRes.ok) {
     const post = computeTreeDigests(targetRoot);
@@ -3873,7 +4437,7 @@ function handleStopInner(repoRoot, mode, client) {
         session_id: sessionId,
         client,
       });
-      return stopAllow(client);
+      return { blocked: false, reason: "" };
     }
     stampRes = {
       ok: false,
@@ -3896,7 +4460,7 @@ function handleStopInner(repoRoot, mode, client) {
         session_id: sessionId,
         client,
       });
-      return stopAllow(client);
+      return { blocked: false, reason: "" };
     }
     stampRes = {
       ok: false,
@@ -3926,7 +4490,7 @@ function handleStopInner(repoRoot, mode, client) {
 
   if (effectiveMode === "observe") {
     process.stderr.write(`[verify-stop:observe] would block stop (${deltaPreview}): ${summary}\n`);
-    return stopAllow(client);
+    return { blocked: false, reason: "" };
   }
 
   if (sess.stop_blocks >= MAX_STOP_BLOCKS) {
@@ -3951,17 +4515,97 @@ function handleStopInner(repoRoot, mode, client) {
         ? `[verify-stop:enforce] circuit breaker tripped after ${MAX_STOP_BLOCKS} blocks; wrote .verify/NEEDS-HUMAN.md and allowing stop.\n`
         : `[verify-stop:enforce] circuit breaker tripped after ${MAX_STOP_BLOCKS} blocks; FAILED to save .verify/NEEDS-HUMAN.md (allowing stop fail-open).\n`,
     );
-    return stopAllow(client);
+    return { blocked: false, reason: "" };
   }
 
   sess.stop_blocks += 1;
-  saveSession(targetRoot, sess);
+  if (!saveSession(targetRoot, sess)) {
+    process.stderr.write(
+      `[verify-stop:enforce] unable to persist session state under ${SESSIONS_DIR_REL} (read-only sandbox?); failing open to prevent infinite Stop loop.\n`,
+    );
+    return { blocked: false, reason: "" };
+  }
   const msg =
     `[verify-stop:enforce] stop blocked (${sess.stop_blocks}/${MAX_STOP_BLOCKS}) for unverified ` +
     `changes (${deltaPreview}): ${summary}. Complete \`dikw-web-verify\` (\`node scripts/verify-check.mjs\`, ` +
     "`triggers`, `.verify/evidence.md` with `VERDICT: PASS`) or escalate via " +
     "`VERDICT: BLOCKED` + `.verify/NEEDS-HUMAN.md`.";
-  return stopBlock(client, msg);
+  return { blocked: true, reason: msg };
+}
+
+function handleStopInner(repoRoot, mode, client) {
+  const effectiveMode = resolveMode(mode);
+  if (effectiveMode === "off") return stopAllow(client);
+
+  const raw = readStdinSafe();
+  let payload = {};
+  if (raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed;
+    } catch {
+      return stopAllow(client);
+    }
+  }
+
+  if (client === "antigravity") {
+    const term = payload.terminationReason;
+    if (term !== undefined && term !== null && term !== "NO_TOOL_CALL") {
+      return stopAllow(client);
+    }
+    if (payload.fullyIdle === false) return stopAllow(client);
+  } else if (client === "claude" && payload.agent_type === "reviewer") {
+    return stopAllow(client);
+  }
+
+  const selfRoot = tryResolveRepoRoot(repoRoot);
+  if (!selfRoot) return stopAllow(client);
+
+  const rawSid =
+    client === "antigravity" ? payload.conversationId || payload.session_id : payload.session_id;
+  const sessionId = String(rawSid || "default");
+
+  const rawCwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
+  const cwdRoot = rawCwd ? sameRepoFamily(rawCwd, selfRoot) : null;
+  const familyWorktrees = listFamilyWorktrees(selfRoot);
+
+  const targets = [];
+  const seen = new Set();
+  const addTarget = (wt) => {
+    if (wt && !seen.has(wt)) {
+      seen.add(wt);
+      targets.push(wt);
+    }
+  };
+
+  if (!rawCwd || cwdRoot !== null) {
+    addTarget(cwdRoot || selfRoot);
+    for (const wt of familyWorktrees) {
+      const existing = loadSessionFile(sessionFilePath(wt, sessionId));
+      if (existing && (existing.touched_paths.length > 0 || existing.ran_shell_mutator)) {
+        addTarget(wt);
+      }
+    }
+  } else {
+    // Foreign cwd (e.g., dual-workspace `dikw-core`): inspect any family worktree
+    // that recorded a session for `sessionId` (baseline or touched/mutated files).
+    for (const wt of familyWorktrees) {
+      const existing = loadSessionFile(sessionFilePath(wt, sessionId));
+      if (
+        existing &&
+        (existing.has_baseline || existing.touched_paths.length > 0 || existing.ran_shell_mutator)
+      ) {
+        addTarget(wt);
+      }
+    }
+    if (targets.length === 0) return stopAllow(client);
+  }
+
+  for (const wt of targets) {
+    const res = evaluateStopForWorktree(wt, { effectiveMode, client, sessionId, payload });
+    if (res.blocked) return stopBlock(client, res.reason);
+  }
+  return stopAllow(client);
 }
 
 function handleStop(repoRoot, mode, client) {
@@ -4063,11 +4707,7 @@ function parseCliArgs(argv) {
     repoRoot: defaultRepoRoot(),
     mode: null,
     cmd: null,
-    tier: "full",
     allowGateChange: false,
-    stages: [],
-    expectHead: null,
-    expectFingerprint: null,
     base: null,
     asJson: false,
   };
@@ -4089,28 +4729,8 @@ function parseCliArgs(argv) {
       const m = arg.slice("--mode=".length);
       if (!["off", "observe", "enforce"].includes(m)) throw new Error(`invalid --mode: ${m}`);
       opts.mode = m;
-    } else if (arg === "--tier") {
-      if (i + 1 >= argv.length) throw new Error("missing value for --tier");
-      opts.tier = argv[++i];
-    } else if (arg.startsWith("--tier=")) {
-      opts.tier = arg.slice("--tier=".length);
     } else if (arg === "--allow-gate-change") {
       opts.allowGateChange = true;
-    } else if (arg === "--stage") {
-      if (i + 1 >= argv.length) throw new Error("missing value for --stage");
-      opts.stages.push(argv[++i]);
-    } else if (arg.startsWith("--stage=")) {
-      opts.stages.push(arg.slice("--stage=".length));
-    } else if (arg === "--expect-head") {
-      if (i + 1 >= argv.length) throw new Error("missing value for --expect-head");
-      opts.expectHead = argv[++i];
-    } else if (arg.startsWith("--expect-head=")) {
-      opts.expectHead = arg.slice("--expect-head=".length);
-    } else if (arg === "--expect-fingerprint") {
-      if (i + 1 >= argv.length) throw new Error("missing value for --expect-fingerprint");
-      opts.expectFingerprint = argv[++i];
-    } else if (arg.startsWith("--expect-fingerprint=")) {
-      opts.expectFingerprint = arg.slice("--expect-fingerprint=".length);
     } else if (arg === "--base") {
       if (i + 1 >= argv.length) throw new Error("missing value for --base");
       opts.base = argv[++i];
@@ -4161,30 +4781,6 @@ export function main(argv = process.argv.slice(2)) {
     process.stdout.write(
       JSON.stringify({ head_sha: headSha, tree_fingerprint: treeFingerprint, fp12 }) + "\n",
     );
-    return 0;
-  }
-  if (cmd === "stamp") {
-    const stages = opts.stages.length > 0 ? opts.stages : ["check"];
-    let stamped;
-    try {
-      stamped = writeStamp(repoRoot, {
-        tier: opts.tier,
-        allowGateChange: opts.allowGateChange,
-        stages,
-        expectedHeadSha: opts.expectHead,
-        expectedFingerprint: opts.expectFingerprint,
-      });
-    } catch (err) {
-      process.stderr.write(`verify-hook: ${err.message}\n`);
-      return 1;
-    }
-    if (!stamped) {
-      process.stderr.write(
-        "verify-hook: working tree changed while checks ran; stamp NOT recorded.\n",
-      );
-      return 1;
-    }
-    process.stdout.write("verify-hook: stamp recorded.\n");
     return 0;
   }
   if (cmd === "check") {

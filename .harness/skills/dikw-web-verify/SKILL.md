@@ -20,8 +20,8 @@ node scripts/verify-check.mjs
 
 - Automatically selects `full` vs `docs` tier from the diff (`--full` forces the full tier; `--allow-gate-change` passes `GATE_HAS_OVERRIDE=true` only to `check:gate` for authorized gate upgrades; `--repo-root <path>` and `--base <ref>` override defaults):
   - **`full` tier** (any code, test, script, config, workflow, or package edit): runs `node scripts/harness-doctor check` -> `npm run verify` (`lint` + `format:check` + `typecheck` + `test:coverage` + `build` + Playwright `test:e2e` + `verify:packages`) -> `npm run check:bundle` -> `npm run check:gate`.
-  - **`docs` tier** (diff touches only `*.md`, `docs/**`, `.harness/**`, and generated `.agents/**`/`.claude/**`/`.codex/**` adapters): runs `node scripts/harness-doctor check` -> `npm run lint` -> `npm run format:check` -> `npx vitest run scripts/harness-doctor.test.mjs scripts/verify-hook.test.mjs scripts/verify-check.test.mjs scripts/check-gate-integrity.test.mjs` -> `npm run check:gate`.
-- `0 failed` is required. After verifying the working-tree fingerprint did not drift mid-run, `verify-check.mjs` atomically writes `.verify/.verify-stamp.json`. Disclose any skipped tests with exact counts and reasons under `NOT-CHECKED` in `.verify/evidence.md`.
+  - **`docs` tier** (diff touches only `*.md`, `docs/**`, `.harness/**`, and generated `.agents/**`/`.claude/**`/`.codex/**` adapters): runs `node scripts/harness-doctor check` -> `npm run lint` -> `npm run format:check` -> `npm run build:packages` -> `npx vitest run scripts/harness-doctor.test.mjs scripts/verify-hook.test.mjs scripts/verify-check.test.mjs scripts/check-gate-integrity.test.mjs` -> `npm run check:gate`.
+- `0 failed` is required. `verify-check.mjs` revokes any prior `.verify/.verify-stamp.json` before running, tees stage output to record runtime `skipped_tests` (for example, the 2 `LIVE_WEB_TOOLS`-gated Playwright specs), and atomically writes `.verify/.verify-stamp.json` only after confirming the working-tree fingerprint did not drift mid-run. When `skipped_tests > 0`, `TESTS` in `.verify/evidence.md` must report the actual skip count (never `0 skipped`) and `NOT-CHECKED` must disclose the exact skipped specs and reasons.
 
 ### 2. Dynamic triggers & domain checks (`scripts/verify-hook.mjs triggers`)
 
@@ -38,9 +38,10 @@ node scripts/verify-hook.mjs triggers
 
 Let `<fp12>` be the first 12 hex chars of `TREE-FINGERPRINT` from Step 2. Create `.verify/proof/<fp12>/` and save raw artifacts there (proof under an older `<fp12>` is rejected after edits):
 
-- **Frontend UI (`src/**`, `packages/web-ui/**`, `public/**`)**: reuse or start a real server (`127.0.0.1:4321`) and run **`dikw-web-verify-frontend`** in a real browser, covering the happy path plus **at least 2 failure/edge cases** in both light and dark modes with zero `console.error`/`pageerror`. Save light/dark screenshots and console checks under `.verify/proof/<fp12>/`.
+- **Frontend UI (`src/**`, `packages/web-ui/**`, `public/**`)**: reuse or start a real server (`127.0.0.1:4321`) and run **`dikw-web-verify-frontend`** in a real browser, covering the happy path plus **at least 2 failure/edge cases** in both light and dark modes with zero `console.error`/`pageerror`. Save **at least 2 image screenshots** (`.png`/`.jpg`/`.jpeg`/`.webp`, light and dark) and console checks under `.verify/proof/<fp12>/` (`evidence-check` enforces `>= 2` image proof files whenever `ui` runtime files change).
 - **BFF / Sidecar / Client SDK (`server/**`, `packages/web-server/**`, `packages/web-client/**`)**: exercise a live Node process with real HTTP/SSE requests (`curl --noproxy "*"` or `fetch`), covering the happy path plus **at least 2 auth, validation, or error-recovery edge cases**. Save raw responses/logs under `.verify/proof/<fp12>/` and shut down any temporary server cleanly.
-- **Consumed `/v1` Core contract (`packages/web-client/src/core/**`, `docs/core-contract.md`, `scripts/smoke-core.mjs`, `scripts/live-core/**`, `tests/e2e/fixtures/**`)**: run **`dikw-web-smoke-core`** (`npm run smoke:core` or `npm run live:verify`) against a live `dikw-core` and save raw output under `.verify/proof/<fp12>/`. Mocked Playwright E2E cannot substitute for a live contract check; if no live `dikw-core` or credentials are available when `/v1` shapes changed, escalate via `VERDICT: BLOCKED` + `.verify/NEEDS-HUMAN.md`.
+- **Consumed `/v1` Core contract (`packages/web-client/src/core/**`, `packages/web-client/src/types/index.ts`, `docs/core-contract.md`, `scripts/smoke-core.mjs`, `scripts/live-core/**`, `tests/e2e/{fixtures.ts,mockApi.ts,fixtures/**}`)**: run **`dikw-web-smoke-core`** (`npm run smoke:core` or `npm run live:verify`) against a live `dikw-core` and save raw output under `.verify/proof/<fp12>/`. Mocked Playwright E2E cannot substitute for a live contract check; if no live `dikw-core` or credentials are available when `/v1` shapes changed, escalate via `VERDICT: BLOCKED` + `.verify/NEEDS-HUMAN.md`.
+- **Multi-layer changes**: when `>= 2` runtime layers (`ui`, `server`, `core`) are modified in one diff, cite distinct proof files per layer or explicit layer markers/mentions (`ui`/`browser`, `server`/`http`/`sse`, `core`/`smoke:core`/`live:verify`) in `E2E` for every touched runtime layer.
 - **Non-runtime changes (docs, `.harness/`, scripts, unit tests)**: save raw checker, black-box CLI verification, and test outputs under `.verify/proof/<fp12>/`.
 
 ### 4. Author `.verify/evidence.md` and validate (`evidence-check`)
@@ -52,14 +53,14 @@ VERDICT: PASS
 HEAD-SHA: <40-char sha>
 TREE-FINGERPRINT: <64-char fp>
 GATE-CHANGE: none
-TESTS: verify-check (full) passed (0 failed, 0 skipped; <N> unit, <M> e2e, bundle & gate green)
+TESTS: verify-check (full) passed (0 failed, 2 skipped; <N> unit, <M> e2e, bundle & gate green)
 TRIGGERED:
 - secrets-and-redaction: PASS — <brief factual evidence>
 - <each triggered check id>: PASS — <brief factual evidence>
 E2E:
 - .verify/proof/<fp12>/<file> — <what was exercised in real browser/server/CLI, happy + >=2 edge cases>
 NOT-CHECKED:
-- none (or exact environment-gated items such as Chrome DevTools MCP unavailable, with counts and reasons)
+- 2 skipped Playwright specs (`tests/e2e/webTools.live.spec.ts`, gated by `LIVE_WEB_TOOLS=1`) and any other environment-gated items with counts and reasons (use `none` only when `skipped_tests == 0`)
 VERIFIED-BY: verify-check(full)+triggers+<legs>,fp:<fp12>
 ```
 
@@ -74,7 +75,7 @@ node scripts/verify-hook.mjs evidence-check
 ### 5. Report, commit with `Verified-by:`, or escalate cleanly
 
 - Print a compact per-leg summary (**leg · status · detail**) where status is `PASS`, `FAIL`, or `SKIPPED` (never report a skip as green).
-- **Ready to commit (`VERDICT: PASS`)**: attach the exact `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` using multi-`-m` or `--trailer` (in Codex, always use `git -C "<absolute worktree path>" commit`), and mirror `- **Verified-by:** ...` into the PR's `## Delivery receipt`. `PreToolUse` validates the stamp, `.verify/evidence.md`, and the commit's `Verified-by:` trailer against the pre-commit snapshot; once the commit advances `HEAD` with a clean working tree, `Stop` refreshes the session baseline automatically (re-run `dikw-web-verify` only if you edit files again after committing).
+- **Ready to commit (`VERDICT: PASS`)**: attach the exact `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` using multi-`-m` or `--trailer` (in Codex, always use `git -C "<absolute worktree path>" commit`), and mirror `- **Verified-by:** ...` into the PR's `## Delivery receipt`. An explicit exemption requires a real Git trailer `Verified-by: none - <reason>` (prose markers are never accepted). `PreToolUse` validates the stamp, complete committed-tree parity, `.verify/evidence.md`, and the commit's `Verified-by:` trailer against the pre-commit snapshot; once the commit advances `HEAD` with a clean working tree, `Stop` refreshes the session baseline automatically (re-run `dikw-web-verify` only if you edit files again after committing).
 - **Honest block (`VERDICT: BLOCKED`)**: if blocked by a genuine user decision, missing live `dikw-core`/credentials for a changed `/v1` contract, or 3 consecutive failed fix rounds on the same check:
   1. Write `.verify/NEEDS-HUMAN.md` containing the current `TREE-FINGERPRINT`, exact failing command/reproduction, observed error, and decision/unblock action needed.
   2. Set `VERDICT: BLOCKED` in `.verify/evidence.md` with matching `HEAD-SHA` and `TREE-FINGERPRINT`.

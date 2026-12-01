@@ -24,6 +24,7 @@
       "id": "oidc-auth-and-roles",
       "when": [
         "packages/web-server/src/auth/**",
+        "packages/web-server/src/{web,agent}/http.ts",
         "packages/web-server/src/agent/requestRouter.ts",
         "packages/web-ui/src/auth/**",
         "packages/web-client/src/types/auth.ts",
@@ -40,6 +41,7 @@
         "packages/web-server/src/agent/**",
         "packages/web-server/src/runtime/**",
         "packages/web-client/src/agent/**",
+        "packages/web-client/src/types/agent.ts",
         "server/agent/**",
         "src/pages/{ChatPage,TracePage}.tsx"
       ],
@@ -68,10 +70,14 @@
       "id": "core-contract-sync",
       "when": [
         "packages/web-client/src/core/**",
+        "packages/web-client/src/types/index.ts",
         "docs/core-contract.md",
         "scripts/smoke-core.mjs",
         "scripts/live-core/**",
-        "tests/e2e/fixtures/**"
+        "tests/e2e/fixtures.ts",
+        "tests/e2e/mockApi.ts",
+        "tests/e2e/fixtures/**",
+        "tests/fixtures/**"
       ],
       "check": "Keep docs/core-contract.md, scripts/smoke-core.mjs, and mocked e2e fixtures in lockstep; when consumed /v1 request/response shapes change, run dikw-web-smoke-core (npm run smoke:core or live:verify) against a live dikw-core.",
       "why": "Playwright e2e mocks /v1 completely and cannot detect schema drift against a real dikw-core server."

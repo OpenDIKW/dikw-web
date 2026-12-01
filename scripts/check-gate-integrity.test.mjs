@@ -967,7 +967,7 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
     hasOverrideLabel: false,
   };
 
-  it("accepts valid fp:<12hex>, Verified-by: none - <reason>, and [skip-verify: <reason>]", () => {
+  it("accepts valid fp:<12hex> and Verified-by: none - <reason>, and rejects [skip-verify:] prose", () => {
     const res = evaluateCommitTrailers({
       commits: [
         {
@@ -978,14 +978,21 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
           sha: "2222222222222222222222222222222222222222",
           message: "docs: typo\n\nVerified-by: none - trivial typo fix\n",
         },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.violations).toEqual([]);
+
+    const proseOnly = evaluateCommitTrailers({
+      commits: [
         {
           sha: "3333333333333333333333333333333333333333",
           message: "chore: wip [skip-verify: emergency hotfix]\n",
         },
       ],
     });
-    expect(res.ok).toBe(true);
-    expect(res.violations).toEqual([]);
+    expect(proseOnly.ok).toBe(false);
+    expect(proseOnly.violations[0].code).toBe("missing-verified-by-trailer");
   });
 
   it("parses trailers with git interpret-trailers --parse", () => {
@@ -1072,6 +1079,17 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
       }).ok,
     ).toBe(false);
 
+    // Empty headRepo/baseRepo -> NOT exempt (strict sameRepo check)
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "dependabot[bot]",
+        headRepo: "",
+        baseRepo: "",
+        changedPaths: ["package.json"],
+      }).ok,
+    ).toBe(false);
+
     // Wrong branch name -> NOT exempt
     expect(
       evaluateCommitTrailers({
@@ -1083,6 +1101,138 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
         changedPaths: ["scripts/live-core/harness.mjs"],
       }).ok,
     ).toBe(false);
+  });
+
+  it("flags .only in brand-new test files and checks uncommitted working-tree weakenings when GATE_CHECK_WORKTREE=true", () => {
+    const newOnlyRes = evaluateGate({
+      ...baseInput,
+      modifiedTests: [
+        {
+          path: "src/new.test.ts",
+          base: null,
+          head: 'it.only("focused", () => { expect(1).toBe(1); });\n',
+        },
+      ],
+    });
+    expect(newOnlyRes.ok).toBe(false);
+    expect(newOnlyRes.violations.map((v) => v.code)).toContain("test-skip-added");
+
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-wt-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet");
+      writeFileSync(join(checkout, "vite.config.ts"), `export default { ${VITE_CONFIG_SRC} };\n`);
+      git("add", ".");
+      git("commit", "--quiet", "-m", "Baseline");
+      const base = git("rev-parse", "HEAD").trim();
+
+      // Uncommitted working-tree weakening (not committed to HEAD)
+      writeFileSync(
+        join(checkout, "vite.config.ts"),
+        `export default { ${VITE_CONFIG_SRC.replace("statements: 60", "statements: 10")} };\n`,
+      );
+      writeFileSync(
+        join(checkout, "untracked.test.mjs"),
+        'it.only("focused", () => { expect(1).toBe(1); });\n',
+      );
+
+      const wtRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_CHECK_WORKTREE: "true",
+          GATE_HAS_OVERRIDE: "false",
+        },
+      });
+      expect(wtRes.status).toBe(1);
+      expect(wtRes.stderr).toContain("coverage-threshold-lowered");
+      expect(wtRes.stderr).toContain("test-skip-added");
+    } finally {
+      const owned = realpathSync.native(checkout);
+      if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-wt-"))
+        rmSync(owned, { recursive: true, force: true });
+    }
+  });
+
+  it("checks in-branch merge commits while excluding GitHub synthetic PR merge commit", () => {
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-merge-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet", "-b", "main");
+      writeFileSync(join(checkout, "README.md"), "base\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "base");
+      const base = git("rev-parse", "HEAD").trim();
+
+      // Create side branch with valid commit, then merge it into feature branch WITHOUT trailer on merge commit
+      git("checkout", "--quiet", "-b", "side");
+      writeFileSync(join(checkout, "side.txt"), "side\n");
+      git("add", ".");
+      git(
+        "commit",
+        "--quiet",
+        "-m",
+        "feat: side",
+        "-m",
+        "Verified-by: verify-check(full),fp:0123456789ab",
+      );
+
+      git("checkout", "--quiet", "-b", "feat", base);
+      writeFileSync(join(checkout, "feat.txt"), "feat\n");
+      git("add", ".");
+      git(
+        "commit",
+        "--quiet",
+        "-m",
+        "feat: main work",
+        "-m",
+        "Verified-by: verify-check(full),fp:0123456789ab",
+      );
+      git("merge", "--quiet", "--no-ff", "side", "-m", "Merge side without trailer");
+      const prHead = git("rev-parse", "HEAD").trim();
+
+      // Synthetic GitHub PR merge commit on top (parent1=base, parent2=prHead)
+      git("checkout", "--quiet", "--detach", base);
+      git("merge", "--quiet", "--no-ff", prHead, "-m", "Merge pull request synthetic");
+
+      const res = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          PR_HEAD_SHA: prHead,
+          GATE_CHECK_TRAILERS: "true",
+          GATE_HAS_OVERRIDE: "false",
+        },
+      });
+      // In-branch merge commit lacks trailer -> caught!
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain("Merge side without trailer");
+      expect(res.stderr).not.toContain("Merge pull request synthetic");
+    } finally {
+      const owned = realpathSync.native(checkout);
+      if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-merge-"))
+        rmSync(owned, { recursive: true, force: true });
+    }
   });
 
   it("enforces GATE_CHECK_TRAILERS=true end-to-end in CLI even with GATE_HAS_OVERRIDE=true", () => {

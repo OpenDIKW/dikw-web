@@ -91,7 +91,7 @@ jobs:
           # Bump the single pin (harness default; CI/nightly reads the same value).
           sed -i "s#process.env.DIKW_CORE_VERSION || \"[0-9.]*\"#process.env.DIKW_CORE_VERSION || \"$LATEST\"#" scripts/live-core/harness.mjs
           git add -A
-          git commit -m "chore(live): bump dikw-core verification target to $LATEST"
+          git commit -m "chore(live): bump dikw-core verification target to $LATEST" -m "Verified-by: none - automated dikw-core version bump (verified by live-integration CI)"
           git push -u origin "$branch"
           gh pr create \
             --title "chore(live): bump dikw-core verification target to $LATEST" \

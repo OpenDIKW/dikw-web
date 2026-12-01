@@ -20,9 +20,9 @@
 // runs when invoked as a CLI.
 
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { posix } from "node:path";
+import { join, posix } from "node:path";
 
 // --- pure parsers ---------------------------------------------------------------
 
@@ -251,10 +251,75 @@ export function parseVerifyChecksConfig(src) {
   }
 }
 
-const SKIP_VERIFY_RE = /\[skip-verify:\s*([^\]\r\n]+?)\s*\]/i;
 const VERIFIED_BY_FP_RE = /^\S.*,fp:[0-9a-f]{12}$/i;
 const VERIFIED_BY_NONE_RE = /^none\s*-\s*\S.*$/i;
 const CORE_BUMP_BRANCH_RE = /^chore\/bump-dikw-core-\d+\.\d+\.\d+$/;
+const ONLY_MARKER_RE = /\b(?:it|test|describe)\.only\b/;
+
+function stripCommentsAndStrings(src) {
+  if (!src) return "";
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === "\\" && i + 1 < src.length) {
+        i += 1;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === "`") inTemplate = false;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += " ";
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += " ";
+      continue;
+    }
+    if (ch === "`") {
+      inTemplate = true;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
 
 /** Parse git trailers from a commit message using `git interpret-trailers --parse`. */
 export function parseCommitTrailers(message) {
@@ -278,8 +343,8 @@ export function parseCommitTrailers(message) {
 }
 
 /**
- * Validate per-commit `Verified-by:` trailers (or `[skip-verify: <reason>]`) with
- * scoped bot exemptions. Trailer failures are NOT overridable by `gate-change`.
+ * Validate per-commit `Verified-by:` trailers with scoped bot exemptions.
+ * Trailer failures are NOT overridable by `gate-change`.
  * @param {{
  *   commits: Array<{sha: string, message: string, trailers?: Array<{key: string, value: string}>}>,
  *   prAuthor?: string,
@@ -298,8 +363,7 @@ export function evaluateCommitTrailers(input) {
   const changedPaths = [...new Set(input?.changedPaths || [])];
 
   const sameRepo =
-    (!headRepo && !baseRepo) ||
-    (Boolean(headRepo) && Boolean(baseRepo) && headRepo.toLowerCase() === baseRepo.toLowerCase());
+    Boolean(headRepo) && Boolean(baseRepo) && headRepo.toLowerCase() === baseRepo.toLowerCase();
 
   const isDependabot =
     sameRepo && (prAuthor === "dependabot[bot]" || prAuthor === "app/dependabot");
@@ -331,8 +395,6 @@ export function evaluateCommitTrailers(input) {
   for (const commit of commits) {
     const sha = String(commit.sha || "");
     const message = String(commit.message || "");
-    const skipMatch = message.match(SKIP_VERIFY_RE);
-    if (skipMatch && skipMatch[1].trim()) continue;
 
     let trailers;
     try {
@@ -353,7 +415,7 @@ export function evaluateCommitTrailers(input) {
       violations.push({
         code: "missing-verified-by-trailer",
         file: sha.slice(0, 12) || "commit",
-        detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) missing valid \`Verified-by: ...,fp:<12hex>\` or \`Verified-by: none - <reason>\` trailer (or \`[skip-verify: <reason>]\`)`,
+        detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) missing valid \`Verified-by: ...,fp:<12hex>\` or \`Verified-by: none - <reason>\` trailer`,
       });
     }
   }
@@ -526,9 +588,16 @@ export function evaluateGate(input) {
     violations.push({ code: "test-file-deleted", file: path, detail: "test file removed" });
   }
   for (const t of input.modifiedTests || []) {
-    // Only an EXISTING test can be weakened; a brand-new file (no base) is new
-    // coverage, and its skip markers / assertion count have nothing to compare against.
-    if (t.base == null) continue;
+    if (t.base == null) {
+      if (t.head && ONLY_MARKER_RE.test(stripCommentsAndStrings(t.head))) {
+        violations.push({
+          code: "test-skip-added",
+          file: t.path,
+          detail: "a `.only` marker was added in a new test file",
+        });
+      }
+      continue;
+    }
     if (countSkipMarkers(t.head) > countSkipMarkers(t.base)) {
       violations.push({
         code: "test-skip-added",
@@ -980,14 +1049,44 @@ function isDiscoveredTest(path, vite, playwright) {
   return unit || browser;
 }
 
+function readWorktreeFile(repoRoot, relPath) {
+  try {
+    const full = join(repoRoot, relPath);
+    const st = lstatSync(full);
+    if (!st.isFile()) return null;
+    return readFileSync(full, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function resolveTrailerTip(baseRef) {
+  const prHeadSha = (process.env.PR_HEAD_SHA || "").trim();
+  if (prHeadSha) return prHeadSha;
+  try {
+    const parents = git(["rev-list", "--parents", "-n", "1", "HEAD"]).trim().split(/\s+/);
+    if (parents.length === 3) {
+      const baseCommit = git(["rev-parse", "--verify", `${baseRef}^{commit}`]).trim();
+      if (parents[1] === baseCommit) return parents[2];
+    }
+  } catch {
+    // fall back to HEAD
+  }
+  return "HEAD";
+}
+
 function main() {
   const baseRef = process.env.GATE_BASE_REF || "origin/main";
   const hasOverrideLabel = process.env.GATE_HAS_OVERRIDE === "true";
+  const checkWorktree = process.env.GATE_CHECK_WORKTREE === "true";
+  const repoRoot = checkWorktree
+    ? realpathSync.native(git(["rev-parse", "--show-toplevel"]).trim())
+    : null;
 
-  // `<base>...HEAD` diffs against the merge base, so unrelated base movement is ignored.
-  const range = `${baseRef}...HEAD`;
-  const nameStatus = git(["diff", "--name-status", "-z", range]);
   const mergeBase = git(["merge-base", baseRef, "HEAD"]).trim();
+  const nameStatus = checkWorktree
+    ? git(["diff", "--name-status", "-z", mergeBase])
+    : git(["diff", "--name-status", "-z", `${baseRef}...HEAD`]);
   const changes = [];
   // NUL-separated records preserve spaces and provide both paths for renames.
   const fields = nameStatus.split("\0");
@@ -999,19 +1098,43 @@ function main() {
     if (!source || !path) throw new Error("Incomplete Git name-status record");
     changes.push({ status, source, path, renamed });
   }
-  const keys = [
+  if (checkWorktree) {
+    const trackedPaths = new Set(changes.map((c) => c.path));
+    const untracked = git(["ls-files", "--others", "--exclude-standard", "-z"]);
+    for (const entry of untracked.split("\0")) {
+      if (
+        !entry ||
+        entry === ".verify" ||
+        entry.startsWith(".verify/") ||
+        entry === ".loop-log.jsonl" ||
+        trackedPaths.has(entry)
+      ) {
+        continue;
+      }
+      changes.push({ status: "A", source: entry, path: entry, renamed: false });
+    }
+  }
+
+  const configPaths = [
     "vite.config.ts",
     "playwright.config.ts",
     "scripts/check-bundle.mjs",
     "package.json",
     ".harness/verify/checks.json",
-  ].flatMap((path) => [mergeBase + ":" + path, "HEAD:" + path]);
+  ];
+  const keys = configPaths.flatMap((path) =>
+    checkWorktree ? [mergeBase + ":" + path] : [mergeBase + ":" + path, "HEAD:" + path],
+  );
   for (const { status, source, path, renamed } of changes) {
     if (
       (renamed && TEST_FILE_RE.test(source)) ||
       (status.startsWith("M") && TEST_FILE_RE.test(path))
-    )
-      keys.push(mergeBase + ":" + source, "HEAD:" + path);
+    ) {
+      keys.push(mergeBase + ":" + source);
+      if (!checkWorktree) keys.push("HEAD:" + path);
+    } else if ((status.startsWith("A") || status.startsWith("C")) && TEST_FILE_RE.test(path)) {
+      if (!checkWorktree) keys.push("HEAD:" + path);
+    }
   }
   const sources = readSourcesAtRefs(keys);
   const showAtRef = (ref, path) => {
@@ -1019,10 +1142,13 @@ function main() {
     if (!sources.has(key)) throw new Error("Git source was not requested: " + key);
     return sources.get(key);
   };
+  const readHead = (path) =>
+    checkWorktree ? readWorktreeFile(repoRoot, path) : showAtRef("HEAD", path);
+
   const baseVite = showAtRef(mergeBase, "vite.config.ts");
-  const headVite = showAtRef("HEAD", "vite.config.ts");
+  const headVite = readHead("vite.config.ts");
   const basePlaywright = showAtRef(mergeBase, "playwright.config.ts");
-  const headPlaywright = showAtRef("HEAD", "playwright.config.ts");
+  const headPlaywright = readHead("playwright.config.ts");
   const deletedTests = [];
   const modifiedTestPaths = [];
   const machineryTouched = [];
@@ -1038,12 +1164,14 @@ function main() {
     } else if (TEST_FILE_RE.test(path)) {
       if (status.startsWith("D")) deletedTests.push(path);
       else if (status.startsWith("M")) modifiedTestPaths.push({ path, basePath: path });
+      else if (status.startsWith("A") || status.startsWith("C"))
+        modifiedTestPaths.push({ path, basePath: null });
     }
   }
 
   const pair = (path, basePath = path) => ({
-    base: showAtRef(mergeBase, basePath),
-    head: showAtRef("HEAD", path),
+    base: basePath === null ? null : showAtRef(mergeBase, basePath),
+    head: readHead(path),
   });
   const modifiedTests = modifiedTestPaths.map(({ path, basePath }) => ({
     path,
@@ -1053,7 +1181,8 @@ function main() {
   const checkTrailers = process.env.GATE_CHECK_TRAILERS === "true";
   let commitTrailers;
   if (checkTrailers) {
-    const revList = git(["rev-list", "--no-merges", `${mergeBase}..HEAD`]).trim();
+    const trailerTip = resolveTrailerTip(baseRef);
+    const revList = git(["rev-list", `${mergeBase}..${trailerTip}`]).trim();
     const shas = revList ? revList.split(/\r?\n/).filter(Boolean) : [];
     const commits = shas.map((sha) => ({
       sha,

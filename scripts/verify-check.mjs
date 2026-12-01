@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Tiered deterministic verification runner for dikw-web.
 //
-// Captures the pre-run working-tree fingerprint, selects `full` vs `docs` tier
-// using `isDocsOnlyDiff()` (unless `--full` is passed), runs all required stages
-// sequentially, verifies the tree did not change mid-run, and atomically writes
+// Captures the pre-run working-tree fingerprint, revokes any stale stamp,
+// selects `full` vs `docs` tier using `isDocsOnlyDiff()` (unless `--full` is
+// passed), runs all required stages sequentially, records runtime skipped-test
+// counts, verifies the tree did not change mid-run, and atomically writes
 // `.verify/.verify-stamp.json`.
 //
 // Pure Node >=24 ESM with zero external dependencies.
@@ -11,11 +12,13 @@
 // Usage:
 //   node scripts/verify-check.mjs [--full] [--allow-gate-change] [--repo-root <path>] [--base <ref>]
 
-import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { realpathSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import {
+  STAMP_REL,
   collectChangedPaths,
   computeTreeFingerprint,
   isDocsOnlyDiff,
@@ -23,15 +26,58 @@ import {
   writeStamp,
 } from "./verify-hook.mjs";
 
+/**
+ * Parse ANSI-stripped Vitest & Playwright summary skip counts from a stage's
+ * combined stdout+stderr output without double-counting `Test Files` summaries
+ * or progress redraws.
+ */
+export function parseSkippedTestCount(rawOutput) {
+  if (!rawOutput || typeof rawOutput !== "string") return 0;
+  const clean = stripVTControlCharacters(rawOutput);
+  let vitestSkipped = 0;
+  let otherSkipped = 0;
+
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^Test Files\b/i.test(line)) continue;
+
+    if (/^Tests\b/i.test(line)) {
+      const m = /\b(\d+)\s+skipped\b/i.exec(line);
+      vitestSkipped = m ? Number(m[1]) : 0;
+      continue;
+    }
+
+    const standalone = /^(\d+)\s+skipped(?:\s*\(|$)/i.exec(line);
+    if (standalone) {
+      otherSkipped += Number(standalone[1]);
+      continue;
+    }
+
+    const inline =
+      /\b\d+\s+passed\b.*\b(\d+)\s+skipped\b/i.exec(line) ||
+      /\b(\d+)\s+skipped\b.*\b\d+\s+passed\b/i.exec(line);
+    if (inline) {
+      otherSkipped += Number(inline[1]);
+    }
+  }
+
+  return vitestSkipped + otherSkipped;
+}
+
 export function buildStages({
   tier,
   allowGateChange = false,
+  baseSha = null,
   platform = process.platform,
   nodeExec = process.execPath,
 } = {}) {
   const npmCmd = platform === "win32" ? "npm.cmd" : "npm";
   const npxCmd = platform === "win32" ? "npx.cmd" : "npx";
-  const gateEnv = allowGateChange ? { GATE_HAS_OVERRIDE: "true" } : {};
+  const gateEnv = {
+    GATE_CHECK_WORKTREE: "true",
+    ...(baseSha && baseSha !== "UNBORN" ? { GATE_BASE_REF: baseSha } : {}),
+    ...(allowGateChange ? { GATE_HAS_OVERRIDE: "true" } : {}),
+  };
 
   if (tier === "docs") {
     return [
@@ -51,6 +97,12 @@ export function buildStages({
         name: "format:check",
         cmd: npmCmd,
         args: ["run", "format:check"],
+        env: {},
+      },
+      {
+        name: "build:packages",
+        cmd: npmCmd,
+        args: ["run", "build:packages"],
         env: {},
       },
       {
@@ -104,22 +156,35 @@ export function buildStages({
 }
 
 function defaultRunStage(stage, repoRoot) {
-  const isWinCmd =
-    process.platform === "win32" && (stage.cmd.endsWith(".cmd") || stage.cmd.endsWith(".bat"));
-  const res = spawnSync(stage.cmd, stage.args, {
-    cwd: repoRoot,
-    env: { ...process.env, ...stage.env },
-    stdio: "inherit",
-    shell: isWinCmd,
+  return new Promise((resolvePromise) => {
+    const isWinCmd =
+      process.platform === "win32" && (stage.cmd.endsWith(".cmd") || stage.cmd.endsWith(".bat"));
+    const child = spawn(stage.cmd, stage.args, {
+      cwd: repoRoot,
+      env: { ...process.env, ...stage.env },
+      stdio: ["inherit", "pipe", "pipe"],
+      shell: isWinCmd,
+    });
+    const chunks = [];
+    child.stdout?.on("data", (chunk) => {
+      process.stdout.write(chunk);
+      chunks.push(chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      process.stderr.write(chunk);
+      chunks.push(chunk);
+    });
+    child.on("error", (err) => {
+      process.stderr.write(`verify-check: failed to launch ${stage.name}: ${err.message}\n`);
+      resolvePromise({ status: 1, output: Buffer.concat(chunks).toString("utf8") });
+    });
+    child.on("close", (code) => {
+      resolvePromise({ status: code ?? 1, output: Buffer.concat(chunks).toString("utf8") });
+    });
   });
-  if (res.error) {
-    process.stderr.write(`verify-check: failed to launch ${stage.name}: ${res.error.message}\n`);
-    return 1;
-  }
-  return res.status ?? 1;
 }
 
-export function runVerifyCheck({
+export async function runVerifyCheck({
   repoRoot,
   forceFull = false,
   allowGateChange = false,
@@ -127,24 +192,34 @@ export function runVerifyCheck({
   platform = process.platform,
   runStage = defaultRunStage,
 } = {}) {
+  // Always revoke any prior stamp before running stages so a failed rerun
+  // cannot leave an earlier passing stamp valid on disk.
+  rmSync(join(repoRoot, STAMP_REL), { force: true });
+
   const pre = computeTreeFingerprint(repoRoot);
   const baseSha = resolveBaseSha(repoRoot, explicitBase);
   const changedPaths = collectChangedPaths(repoRoot, baseSha);
   const tier = forceFull ? "full" : isDocsOnlyDiff(changedPaths) ? "docs" : "full";
-  const stages = buildStages({ tier, allowGateChange, platform });
+  const stages = buildStages({ tier, allowGateChange, baseSha, platform });
 
   process.stdout.write(
     `verify-check: tier=${tier} allow_gate_change=${allowGateChange} head=${pre.headSha.slice(0, 12)} fp=${pre.fp12}\n`,
   );
 
+  let skippedTests = 0;
   for (const stage of stages) {
     process.stdout.write(`verify-check: running stage '${stage.name}'...\n`);
-    const code = runStage(stage, repoRoot);
+    const rawResult = await runStage(stage, repoRoot);
+    const code = typeof rawResult === "number" ? rawResult : (rawResult?.status ?? 1);
+    const output = typeof rawResult === "object" && rawResult ? String(rawResult.output || "") : "";
     if (code !== 0) {
       process.stderr.write(
         `verify-check: stage '${stage.name}' failed (exit ${code}); stamp NOT recorded.\n`,
       );
       return { ok: false, exitCode: code, tier, failedStage: stage.name, stamp: null };
+    }
+    if (stage.name === "verify" || stage.name === "gate-tests") {
+      skippedTests += parseSkippedTestCount(output);
     }
   }
 
@@ -152,6 +227,7 @@ export function runVerifyCheck({
     tier,
     allowGateChange,
     stages: stages.map((s) => s.name),
+    skippedTests,
     expectedHeadSha: pre.headSha,
     expectedFingerprint: pre.treeFingerprint,
   });
@@ -163,7 +239,7 @@ export function runVerifyCheck({
   }
 
   process.stdout.write(
-    `verify-check: PASS — stamp recorded (tier=${stamp.tier}, fp=${pre.fp12}).\n`,
+    `verify-check: PASS — stamp recorded (tier=${stamp.tier}, skipped_tests=${stamp.skipped_tests}, fp=${pre.fp12}).\n`,
   );
   return { ok: true, exitCode: 0, tier, failedStage: null, stamp };
 }
@@ -204,7 +280,7 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-export function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2)) {
   let opts;
   try {
     opts = parseCliArgs(argv);
@@ -212,7 +288,7 @@ export function main(argv = process.argv.slice(2)) {
     process.stderr.write(`verify-check: ${err.message}\n`);
     return 2;
   }
-  const result = runVerifyCheck(opts);
+  const result = await runVerifyCheck(opts);
   return result.exitCode;
 }
 
@@ -229,5 +305,7 @@ function isInvokedDirectly() {
 }
 
 if (isInvokedDirectly()) {
-  process.exitCode = main(process.argv.slice(2));
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
 }
