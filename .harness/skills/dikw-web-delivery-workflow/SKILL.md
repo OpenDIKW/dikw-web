@@ -30,9 +30,9 @@ There are two layers of verification: **self-verify while you build** (steps 2â€
 
 3. **Simplify.** For a code change, inspect the diff for unnecessary complexity (use `/simplify` when available) (reuse, simplification, altitude). It checks quality only; it does not hunt bugs.
 
-4. **Verify behavior deterministically.**
-   - Run `npm.cmd run lint` and `npm.cmd run typecheck`, then the smallest useful `npx vitest run <file>` while you iterate.
-   - Run `npm.cmd run format` so Prettier passes (`lint` and `format:check` are both in `verify`).
+4. **Verify behavior deterministically (`dikw-web-verify`).**
+   - While iterating, run `npm.cmd run lint`, `npm.cmd run typecheck`, `npm.cmd run format`, and the smallest useful `npx vitest run <file>`.
+   - Before committing or stopping, run **`dikw-web-verify`** end-to-end: `node scripts/verify-check.mjs` (writes `.verify/.verify-stamp.json`), `node scripts/verify-hook.mjs triggers`, layered real-system proof under `.verify/proof/<fp12>/`, and `.verify/evidence.md` validated by `node scripts/verify-hook.mjs evidence-check`.
    - Do not lower the coverage thresholds in `vite.config.ts` to pass.
 
 5. **Verify in the browser.** If the change touched UI (`src/pages`, `src/components`, `src/styles.css`, `packages/web-ui`, chrome), run **`dikw-web-verify-frontend`**.
@@ -44,7 +44,7 @@ There are two layers of verification: **self-verify while you build** (steps 2â€
    | tier | the diff touches | review |
    |---|---|---|
    | **S** | only docs outside `src/` and `packages/*/src/` (`*.md`, `docs/**`) that are not instruction files; or a version / CHANGELOG-only release bump | independent code review once |
-   | **M** | anything else: code, tests, scripts, dependencies, and the instruction files (`AGENTS.md`, `harness/**`, `scripts/harness-doctor` and the three client adapters), because they change agent behavior | codex (â‰¤ 3 rounds) + independent code review |
+   | **M** | anything else: code, tests, scripts, dependencies, and the instruction files (`AGENTS.md`, `.harness/**`, `scripts/harness-doctor` and the three client adapters), because they change agent behavior | codex (â‰¤ 3 rounds) + independent code review |
    | **L** | `packages/web-server/src/auth/**`, `requestRouter.ts`, the frozen `/agent/*` contract, Markdown sanitizing in `packages/web-ui/src/reader/**`, the publish flow (`scripts/*publish*`, `publish-packages.yml`), or any gate-machinery path covered by `isMachineryPath` in `scripts/check-gate-integrity.mjs`, including the harness generator and fixer definitions | tier M + a fresh-context subagent review |
 
    - **Codex:** run `codex review --base main` in the background. Fix, then run it again. Stop after 3 rounds or when a round has no new actionable finding.
@@ -53,15 +53,15 @@ There are two layers of verification: **self-verify while you build** (steps 2â€
    - **Triage every finding the same way.** Ask each reviewer to report merge-blocking problems first, each with the file and line, why it is wrong, and how to show that it fails. Read the cited code before you fix. Fix every actionable finding, blocking or not. Reject a nitpick or a false positive with a one-line reason.
    - This local review is the real gate. If you merge with `--auto`, CodeRabbit is often outrun and never reviews.
 
-7. **Sync docs.** Check `AGENTS.md`, `harness/rules/**`, `README.md`, and the relevant `docs/*.md` against the diff.
+7. **Sync docs.** Check `AGENTS.md`, `.harness/rules/**`, `README.md`, and the relevant `docs/*.md` against the diff.
    Update every contract, behavior, command, or doc index that drifted, in the **same** change. Markdown on disk is English-only in this repo.
 
 8. **Final gate + PR.**
-   - `npm.cmd run verify` (lint + format:check + typecheck + coverage + build + e2e + `verify:packages`) must be green. Then run `npm.cmd run check:bundle` (gzip budget) and `npm.cmd run check:gate` (reward-hacking gate). CI runs both too; `check:gate` is the required `gate-integrity` job.
-   - If `check:gate` flags a *deliberate* weakening, a maintainer must add the `gate-change` label. **WARNING:** never route around the gate.
+   - Run `dikw-web-verify` to completion (`node scripts/verify-check.mjs`, `triggers`, `.verify/proof/<fp12>/`, and `evidence-check` exiting `0`). That runs `harness-doctor check`, `npm run verify` (lint + format:check + typecheck + coverage + build + e2e + `verify:packages`), `check:bundle`, and `check:gate`.
+   - If `check:gate` or `triggers` flags a *deliberate* gate upgrade, pass `--allow-gate-change`, record `GATE-CHANGE:` in `.verify/evidence.md`, and ask a maintainer to add the `gate-change` PR label. **WARNING:** never self-apply `gate-change` or route around the gate.
    - When the change warrants it, bump `package.json` version (3-digit SemVer) and add a `CHANGELOG.md` entry under the matching version heading. On merge to `main`, CI's `release` job cuts the GitHub Release `dikw-web-v<version>` from `package.json`, with notes from the matching CHANGELOG section (`scripts/changelog-notes.mjs`). It is idempotent: only a version bump creates a new tag.
-   - Branch with a descriptive name. Commit as `<type>(<scope>): <subject>` (see recent `git log`). Push. Run `gh pr create`.
-   - CI runs lint + format:check + typecheck + coverage + build + e2e + bundle budget + `gate-integrity` + security scans (npm audit, gitleaks, Trivy, CodeQL).
+   - Branch with a descriptive name. Commit as `<type>(<scope>): <subject>` carrying the exact `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` (via multi-`-m` or `--trailer`). Push. Run `gh pr create` with a `## Delivery receipt` section mirroring `- **Verified-by:** ...`.
+   - CI runs lint + format:check + typecheck + coverage + build + e2e + bundle budget + `gate-integrity` (including per-commit `Verified-by:` trailer verification) + security scans (npm audit, gitleaks, Trivy, CodeQL).
 
 9. **Watch CI + PR comments; resolve, then merge.** Run the **`dikw-web-watch-ci`** skill.
    It watches checks (`gh pr checks <N> --watch`, `gh run view <run-id> --log-failed`) and the review prose (the `reviews`, `pulls/<N>/comments`, and `issues/<N>/comments` APIs), sends real failures to the `fixer` agent, reruns an infrastructure failure at most once (a failed test is a real failure), logs each transition to `.loop-log.jsonl`, and merges explicitly (never `--auto`).

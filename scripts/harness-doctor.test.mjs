@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -33,21 +34,21 @@ function createWorktree(temp) {
   function exec(command, args = []) {
     return execFileSync(command, args, { cwd: repo, env: childEnv });
   }
-  function run(args = [], cwd = repo) {
+  function run(args = [], cwd = repo, input = "{}") {
     return spawnSync(process.execPath, [join(repo, "scripts/harness-doctor"), ...args], {
       cwd,
       env: childEnv,
       encoding: "utf8",
-      input: "{}",
+      input,
     });
   }
   mkdirSync(join(repo, "scripts"), { recursive: true });
   exec("git", ["init", "-q"]);
-  for (const name of ["scripts/harness-doctor", "harness", "AGENTS.md"]) {
+  for (const name of ["scripts/harness-doctor", ".harness", "AGENTS.md"]) {
     cpSync(join(source, name), join(repo, name), { recursive: true });
   }
   expect(run(["sync"]).status).toBe(0);
-  return { repo, run, exec };
+  return { repo, run, exec, childEnv };
 }
 
 it("isolates the fixture's Git operations from the invoking hook", () => {
@@ -72,9 +73,10 @@ describe("in a fresh worktree", () => {
   let repo;
   let run;
   let exec;
+  let childEnv;
   beforeEach(() => {
     temp = mkdtempSync(join(tmpdir(), "dikw-doctor-"));
-    ({ repo, run, exec } = createWorktree(temp));
+    ({ repo, run, exec, childEnv } = createWorktree(temp));
   });
   afterEach(() => rmSync(temp, { recursive: true, force: true }));
 
@@ -127,8 +129,8 @@ describe("in a fresh worktree", () => {
     const skill = "skills/dikw-web-watch-ci";
     const relative = "fixtures/check result.bin";
     const bytes = Buffer.from([0, 13, 10, 255]);
-    mkdirSync(join(repo, "harness", skill, "fixtures"));
-    writeFileSync(join(repo, "harness", skill, relative), bytes);
+    mkdirSync(join(repo, ".harness", skill, "fixtures"));
+    writeFileSync(join(repo, ".harness", skill, relative), bytes);
     expect(run(["sync"]).status).toBe(0);
     const target = join(repo, ".agents", skill, relative);
     rmSync(target);
@@ -178,7 +180,13 @@ describe("in a fresh worktree", () => {
   });
 
   it("routes the verification gate and its generated fixer to the gate contract", () => {
-    for (const path of ["scripts/harness-doctor", ".codex/agents/fixer.toml"]) {
+    for (const path of [
+      "scripts/harness-doctor",
+      ".codex/agents/fixer.toml",
+      ".harness/verify/checks.json",
+      "scripts/verify-hook.mjs",
+      "AGENTS.md",
+    ]) {
       expect(run(["rules", path]).stdout.trim()).toBe(".codex/rules/areas/build-and-gates.md");
     }
   });
@@ -244,9 +252,157 @@ describe("in a fresh worktree", () => {
     },
   );
 
+  it("generates PreToolUse and Stop hooks and upgrades SessionStart-only configs cleanly", () => {
+    const claude = JSON.parse(readFileSync(join(repo, ".claude/settings.json"), "utf8"));
+    const codex = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
+    const agy = JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"));
+
+    expect(claude.hooks.PreToolUse).toHaveLength(1);
+    expect(claude.hooks.Stop[0].hooks[0].command).toContain("claude-stop || true");
+    expect(codex.hooks.PreToolUse).toHaveLength(1);
+    expect(codex.hooks.Stop[0].hooks[0].command).toContain("codex-stop || true");
+    expect(agy["verify-before-commit"].PreToolUse).toHaveLength(2);
+    expect(agy["verify-before-stop"].Stop[0].command).toContain("antigravity-stop || true");
+
+    // Simulate legacy SessionStart-only configs across all three clients.
+    writeFileSync(
+      join(repo, ".claude/settings.json"),
+      JSON.stringify({
+        permissions: { allow: ["Bash(npm test)"] },
+        hooks: { SessionStart: claude.hooks.SessionStart },
+      }),
+    );
+    writeFileSync(
+      join(repo, ".codex/hooks.json"),
+      JSON.stringify({ hooks: { SessionStart: codex.hooks.SessionStart } }),
+    );
+    writeFileSync(
+      join(repo, ".agents/hooks.json"),
+      JSON.stringify({ "harness-doctor": agy["harness-doctor"] }),
+    );
+
+    expect(run(["check"]).status).toBe(1);
+    expect(run(["sync"]).status).toBe(0);
+    expect(run(["check"]).status).toBe(0);
+
+    const upgradedClaude = JSON.parse(readFileSync(join(repo, ".claude/settings.json"), "utf8"));
+    expect(upgradedClaude.permissions).toEqual({ allow: ["Bash(npm test)"] });
+    expect(upgradedClaude.hooks).toEqual(claude.hooks);
+    expect(JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"))).toEqual(codex);
+    expect(JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"))).toEqual(agy);
+  });
+
+  it("validates .harness/verify/checks.json schema and glob patterns", () => {
+    const checksPath = join(repo, ".harness/verify/checks.json");
+    const valid = readFileSync(checksPath, "utf8");
+
+    const invalidCases = [
+      ["missing", null, "missing .harness/verify/checks.json"],
+      ["bad json", "{", "invalid JSON"],
+      ["non-object", "[]", "top-level must be an object"],
+      ["empty checks", JSON.stringify({ checks: [] }), "non-empty list"],
+      [
+        "invalid id",
+        JSON.stringify({ checks: [{ id: "Bad_Id", when: ["**"], check: "c", why: "w" }] }),
+        "invalid id",
+      ],
+      [
+        "duplicate id",
+        JSON.stringify({
+          checks: [
+            { id: "dup", when: ["**"], check: "c", why: "w" },
+            { id: "dup", when: ["**"], check: "c", why: "w" },
+          ],
+        }),
+        "duplicate id",
+      ],
+      [
+        "missing when",
+        JSON.stringify({ checks: [{ id: "a", when: [], check: "c", why: "w" }] }),
+        "missing when",
+      ],
+      [
+        "bad glob",
+        JSON.stringify({ checks: [{ id: "a", when: ["../escape"], check: "c", why: "w" }] }),
+        "unsupported rule pattern",
+      ],
+      [
+        "missing check",
+        JSON.stringify({ checks: [{ id: "a", when: ["**"], check: "  ", why: "w" }] }),
+        "missing check",
+      ],
+      [
+        "missing why",
+        JSON.stringify({ checks: [{ id: "a", when: ["**"], check: "c", why: "" }] }),
+        "missing why",
+      ],
+    ];
+
+    for (const [, content, expectedErr] of invalidCases) {
+      if (content === null) rmSync(checksPath, { force: true });
+      else writeFileSync(checksPath, content);
+      const result = run(["check"]);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(expectedErr);
+    }
+
+    writeFileSync(checksPath, valid);
+    expect(run(["check"]).status).toBe(0);
+  });
+
+  it("forwards session-start stdin to verify-hook.mjs to initialize a session baseline", () => {
+    for (const script of ["scripts/verify-hook.mjs", "scripts/check-gate-integrity.mjs"]) {
+      cpSync(join(source, script), join(repo, script));
+    }
+    exec("git", ["config", "user.email", "test@example.com"]);
+    exec("git", ["config", "user.name", "Test"]);
+    exec("git", ["add", "AGENTS.md"]);
+    exec("git", ["commit", "-q", "-m", "init"]);
+
+    const payload = JSON.stringify({ conversationId: "agy-session-42", cwd: repo });
+    const result = run(["session-start", "antigravity"], repo, payload);
+    expect(result.status).toBe(0);
+    const body = JSON.parse(result.stdout);
+    expect(body.injectSteps[0].systemMessage.systemMessage).toBe("harness-doctor: OK");
+
+    const sessionsDir = join(repo, ".verify/sessions");
+    expect(existsSync(sessionsDir)).toBe(true);
+    const sessionFiles = readdirSync(sessionsDir).filter((f) => f.endsWith(".json"));
+    expect(sessionFiles.length).toBeGreaterThanOrEqual(1);
+    const sessionData = JSON.parse(readFileSync(join(sessionsDir, sessionFiles[0]), "utf8"));
+    expect(sessionData.client).toBe("antigravity");
+    expect(sessionData.has_baseline).toBe(true);
+  });
+
+  it("falls back to script repo root when invoked from a non-git dir or foreign repo", () => {
+    // Non-git directory
+    const outside = join(temp, "outside");
+    mkdirSync(outside);
+    const fromOutside = run(["check"], outside);
+    expect(fromOutside.status).toBe(0);
+    expect(fromOutside.stdout.trim()).toBe("harness-doctor: OK");
+
+    // Foreign git repo with its own non-Node .harness/manifest.json (like dikw-core)
+    const foreignRepo = join(temp, "foreign-core");
+    mkdirSync(join(foreignRepo, ".harness"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: foreignRepo, env: childEnv });
+    writeFileSync(
+      join(foreignRepo, ".harness/manifest.json"),
+      JSON.stringify({
+        sessionStart: {
+          name: "harness-doctor",
+          command: "uv run --offline --no-project python scripts/harness-doctor",
+        },
+      }),
+    );
+    const fromForeign = run(["check"], foreignRepo);
+    expect(fromForeign.status).toBe(0);
+    expect(fromForeign.stdout.trim()).toBe("harness-doctor: OK");
+  });
+
   it("preserves executable skill helpers and detects changes to their mode", () => {
     const suffix = "skills/dikw-web-watch-ci/check.sh";
-    const src = join(repo, "harness", suffix);
+    const src = join(repo, ".harness", suffix);
     const copies = [".claude", ".agents"].map((base) => join(repo, base, suffix));
     writeFileSync(src, "#!/bin/sh\nexit 0\n");
     if (process.platform === "win32") {
@@ -274,7 +430,7 @@ describe("in a fresh worktree", () => {
 });
 
 describe("shared path-routing fixtures", () => {
-  const fixture = JSON.parse(readFileSync(join(source, "harness/tests/routing.json"), "utf8"));
+  const fixture = JSON.parse(readFileSync(join(source, ".harness/tests/routing.json"), "utf8"));
   let temp;
   let repo;
   let run;
@@ -282,11 +438,11 @@ describe("shared path-routing fixtures", () => {
   beforeAll(() => {
     temp = mkdtempSync(join(tmpdir(), "dikw-routing-"));
     ({ repo, run } = createWorktree(temp));
-    const path = join(repo, "harness/manifest.json");
+    const path = join(repo, ".harness/manifest.json");
     const manifest = JSON.parse(readFileSync(path, "utf8"));
     for (const [name, globs] of Object.entries(fixture.patterns)) {
       manifest.rules[name] = globs.map((glob) => "fixture/" + glob);
-      writeFileSync(join(repo, "harness/rules", name + ".md"), name + "\n");
+      writeFileSync(join(repo, ".harness/rules", name + ".md"), name + "\n");
     }
     writeFileSync(path, JSON.stringify(manifest));
     expect(run(["sync"]).status).toBe(0);

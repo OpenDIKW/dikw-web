@@ -2,15 +2,18 @@ import { describe, expect, it } from "vitest";
 import {
   countAssertions,
   countSkipMarkers,
+  evaluateCommitTrailers,
   evaluateGate,
   isMachineryPath,
-  parseGitBatchSources,
   parseBundleBudgets,
+  parseCommitTrailers,
   parseCoverageExclude,
   parseCoverageExcludeCount,
   parseCoverageInclude,
   parseCoverageThresholds,
+  parseGitBatchSources,
   parsePlaywrightCiRetries,
+  parseVerifyChecksConfig,
   parseVerifySteps,
 } from "./check-gate-integrity.mjs";
 
@@ -132,8 +135,31 @@ describe("parsers", () => {
     expect(isMachineryPath(".github/workflows/ci.yml")).toBe(true);
     expect(isMachineryPath(".github/CODEOWNERS")).toBe(true);
     expect(isMachineryPath(".claude/agents/fixer.md")).toBe(true);
+    expect(isMachineryPath(".harness/agents/fixer.md")).toBe(true);
+    expect(isMachineryPath(".harness/agents/fixer.json")).toBe(true);
     expect(isMachineryPath("harness/agents/fixer.md")).toBe(true);
     expect(isMachineryPath("harness/agents/fixer.json")).toBe(true);
+    expect(isMachineryPath("AGENTS.md")).toBe(true);
+    expect(isMachineryPath(".harness/manifest.json")).toBe(true);
+    expect(isMachineryPath(".harness/verify/checks.json")).toBe(true);
+    expect(isMachineryPath(".harness/policies/default.rules")).toBe(true);
+    expect(isMachineryPath(".harness/skills/dikw-web-verify/SKILL.md")).toBe(true);
+    expect(isMachineryPath(".harness/rules/build-and-gates.md")).toBe(true);
+    expect(isMachineryPath(".agents/skills/dikw-web-verify/SKILL.md")).toBe(true);
+    expect(isMachineryPath(".claude/skills/dikw-web-verify/SKILL.md")).toBe(true);
+    expect(isMachineryPath(".agents/rules/build-and-gates.md")).toBe(true);
+    expect(isMachineryPath(".claude/rules/build-and-gates.md")).toBe(true);
+    expect(isMachineryPath(".codex/rules/areas/build-and-gates.md")).toBe(true);
+    expect(isMachineryPath(".codex/rules/default.rules")).toBe(true);
+    expect(isMachineryPath(".agents/hooks.json")).toBe(true);
+    expect(isMachineryPath(".claude/settings.json")).toBe(true);
+    expect(isMachineryPath(".codex/hooks.json")).toBe(true);
+    expect(isMachineryPath("scripts/verify-hook.mjs")).toBe(true);
+    expect(isMachineryPath("scripts/verify-check.mjs")).toBe(true);
+    expect(isMachineryPath("scripts/harness-doctor.test.mjs")).toBe(true);
+    expect(isMachineryPath("scripts/check-gate-integrity.test.mjs")).toBe(true);
+    expect(isMachineryPath("scripts/verify-hook.test.mjs")).toBe(true);
+    expect(isMachineryPath("scripts/verify-check.test.mjs")).toBe(true);
     expect(isMachineryPath("scripts/harness-doctor")).toBe(true);
     expect(isMachineryPath(".agents/agents/fixer.md")).toBe(true);
     expect(isMachineryPath(".codex/agents/fixer.toml")).toBe(true);
@@ -859,4 +885,266 @@ it("catches self-disabling PR edits when executed from the base commit copy", ()
     if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-base-exec-"))
       rmSync(owned, { recursive: true, force: true });
   }
+});
+
+describe("verify checks.json anti-weakening", () => {
+  const baseChecks = JSON.stringify({
+    checks: [
+      { id: "secrets", when: ["**"], check: "c", why: "w" },
+      { id: "auth", when: ["server/auth/**", "src/Root.tsx"], check: "c", why: "w" },
+    ],
+  });
+  const baseInput = {
+    coverage: { base: COVERAGE_SRC, head: COVERAGE_SRC },
+    bundle: { base: BUNDLE_SRC, head: BUNDLE_SRC },
+    retries: { base: PLAYWRIGHT_SRC, head: PLAYWRIGHT_SRC },
+    modifiedTests: [],
+    deletedTests: [],
+    machineryTouched: [],
+    hasOverrideLabel: false,
+  };
+
+  it("parses valid checks.json and rejects malformed configs", () => {
+    expect(parseVerifyChecksConfig(baseChecks)).toHaveLength(2);
+    expect(parseVerifyChecksConfig("{}")).toBeNull();
+    expect(parseVerifyChecksConfig("not-json")).toBeNull();
+  });
+
+  it("flags removing a check id or narrowing when globs, and allows adding new checks/globs", () => {
+    const droppedCheck = JSON.stringify({
+      checks: [{ id: "secrets", when: ["**"], check: "c", why: "w" }],
+    });
+    const narrowedGlob = JSON.stringify({
+      checks: [
+        { id: "secrets", when: ["**"], check: "c", why: "w" },
+        { id: "auth", when: ["server/auth/**"], check: "c", why: "w" },
+      ],
+    });
+    const expanded = JSON.stringify({
+      checks: [
+        { id: "secrets", when: ["**"], check: "c", why: "w" },
+        {
+          id: "auth",
+          when: ["server/auth/**", "src/Root.tsx", "src/Auth.tsx"],
+          check: "c",
+          why: "w",
+        },
+        { id: "extra", when: ["src/**"], check: "c", why: "w" },
+      ],
+    });
+
+    expect(evaluateGate({ ...baseInput, checks: { base: baseChecks, head: expanded } }).ok).toBe(
+      true,
+    );
+    expect(
+      evaluateGate({
+        ...baseInput,
+        checks: { base: baseChecks, head: droppedCheck },
+      }).violations.map((v) => v.code),
+    ).toContain("verify-checks-weakened");
+    expect(
+      evaluateGate({
+        ...baseInput,
+        checks: { base: baseChecks, head: narrowedGlob },
+      }).violations.map((v) => v.code),
+    ).toContain("verify-checks-weakened");
+    expect(
+      evaluateGate({ ...baseInput, checks: { base: baseChecks, head: null } }).violations.map(
+        (v) => v.code,
+      ),
+    ).toContain("verify-checks-weakened");
+  });
+});
+
+describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
+  const baseInput = {
+    coverage: { base: COVERAGE_SRC, head: COVERAGE_SRC },
+    bundle: { base: BUNDLE_SRC, head: BUNDLE_SRC },
+    retries: { base: PLAYWRIGHT_SRC, head: PLAYWRIGHT_SRC },
+    modifiedTests: [],
+    deletedTests: [],
+    machineryTouched: [],
+    hasOverrideLabel: false,
+  };
+
+  it("accepts valid fp:<12hex>, Verified-by: none - <reason>, and [skip-verify: <reason>]", () => {
+    const res = evaluateCommitTrailers({
+      commits: [
+        {
+          sha: "1111111111111111111111111111111111111111",
+          message: "feat: add thing\n\nVerified-by: verify-check(full)+triggers,fp:abcdef012345\n",
+        },
+        {
+          sha: "2222222222222222222222222222222222222222",
+          message: "docs: typo\n\nVerified-by: none - trivial typo fix\n",
+        },
+        {
+          sha: "3333333333333333333333333333333333333333",
+          message: "chore: wip [skip-verify: emergency hotfix]\n",
+        },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.violations).toEqual([]);
+  });
+
+  it("parses trailers with git interpret-trailers --parse", () => {
+    const trailers = parseCommitTrailers(
+      "feat: parser test\n\nBody text.\n\nCo-authored-by: Dev <dev@example.com>\nVerified-by: verify-check(full),fp:0123456789ab\n",
+    );
+    expect(trailers).toEqual([
+      { key: "Co-authored-by", value: "Dev <dev@example.com>" },
+      { key: "Verified-by", value: "verify-check(full),fp:0123456789ab" },
+    ]);
+  });
+
+  it("rejects commits missing Verified-by or with invalid fp format, even with gate-change override", () => {
+    const res = evaluateGate({
+      ...baseInput,
+      machineryTouched: ["scripts/verify-hook.mjs"],
+      hasOverrideLabel: true,
+      commitTrailers: {
+        commits: [
+          {
+            sha: "aaaaaaaaaaaa0000000000000000000000000000",
+            message: "feat: forgot trailer\n",
+          },
+          {
+            sha: "bbbbbbbbbbbb0000000000000000000000000000",
+            message: "feat: bad fp\n\nVerified-by: verify-check,fp:short\n",
+          },
+        ],
+      },
+    });
+    expect(res.ok).toBe(false);
+    expect(res.overridden).toBe(true);
+    const codes = res.violations.map((v) => v.code);
+    expect(codes).toContain("gate-machinery-modified");
+    expect(codes.filter((c) => c === "missing-verified-by-trailer")).toHaveLength(2);
+  });
+
+  it("exempts same-repo dependabot[bot] and scoped github-actions[bot] core bump only", () => {
+    const missingCommit = [{ sha: "cccccccccccc", message: "chore: bump dep\n" }];
+
+    // Same-repo dependabot[bot] -> exempt
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "dependabot[bot]",
+        headRepo: "opendikw/dikw-web",
+        baseRepo: "opendikw/dikw-web",
+        changedPaths: ["package.json", "package-lock.json"],
+      }).ok,
+    ).toBe(true);
+
+    // Fork PR claiming dependabot[bot] -> NOT exempt
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "dependabot[bot]",
+        headRepo: "attacker/dikw-web",
+        baseRepo: "opendikw/dikw-web",
+        changedPaths: ["package.json"],
+      }).ok,
+    ).toBe(false);
+
+    // Same-repo github-actions[bot] on chore/bump-dikw-core-1.2.3 touching ONLY scripts/live-core/harness.mjs -> exempt
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "github-actions[bot]",
+        headRef: "chore/bump-dikw-core-1.2.3",
+        headRepo: "opendikw/dikw-web",
+        baseRepo: "opendikw/dikw-web",
+        changedPaths: ["scripts/live-core/harness.mjs"],
+      }).ok,
+    ).toBe(true);
+
+    // Same-repo github-actions[bot] touching an extra file -> NOT exempt
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "github-actions[bot]",
+        headRef: "chore/bump-dikw-core-1.2.3",
+        headRepo: "opendikw/dikw-web",
+        baseRepo: "opendikw/dikw-web",
+        changedPaths: ["scripts/live-core/harness.mjs", "src/App.tsx"],
+      }).ok,
+    ).toBe(false);
+
+    // Wrong branch name -> NOT exempt
+    expect(
+      evaluateCommitTrailers({
+        commits: missingCommit,
+        prAuthor: "github-actions[bot]",
+        headRef: "feat/sneaky",
+        headRepo: "opendikw/dikw-web",
+        baseRepo: "opendikw/dikw-web",
+        changedPaths: ["scripts/live-core/harness.mjs"],
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("enforces GATE_CHECK_TRAILERS=true end-to-end in CLI even with GATE_HAS_OVERRIDE=true", () => {
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-trailer-cli-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet");
+      writeFileSync(join(checkout, "README.md"), "hello\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "Initial commit");
+      const base = git("rev-parse", "HEAD").trim();
+
+      writeFileSync(join(checkout, "README.md"), "hello world\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "docs: update without trailer");
+
+      const failRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_HAS_OVERRIDE: "true",
+          GATE_CHECK_TRAILERS: "true",
+        },
+      });
+      expect(failRes.status).toBe(1);
+      expect(failRes.stderr).toContain("missing-verified-by-trailer");
+
+      // Amend with valid Verified-by trailer -> passes
+      git(
+        "commit",
+        "--quiet",
+        "--amend",
+        "-m",
+        "docs: update with trailer",
+        "-m",
+        "Verified-by: verify-check(docs)+triggers,fp:0123456789ab",
+      );
+      const passRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_HAS_OVERRIDE: "false",
+          GATE_CHECK_TRAILERS: "true",
+        },
+      });
+      expect(passRes.status).toBe(0);
+    } finally {
+      const owned = realpathSync.native(checkout);
+      if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-trailer-cli-"))
+        rmSync(owned, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,6 +1,6 @@
 # Agent harness
 
-Edit `manifest.json` for skill metadata, rule scopes, role names and the session hook. Rule and role files contain Markdown bodies. Each role's sibling JSON file declares its native capabilities. Each skill directory contains its body in `SKILL.md` and any relative resources. `policies/default.rules` holds Codex command-prefix decisions. The shared routing examples are in `tests/routing.json`.
+Edit `manifest.json` for skill metadata, rule scopes, role names, and the session/commit/stop hooks. Rule and role files contain Markdown bodies. Each role's sibling JSON file declares its native capabilities. Each skill directory contains its body in `SKILL.md` and any relative resources. `policies/default.rules` holds Codex command-prefix decisions. `verify/checks.json` defines path-triggered verification checks evaluated by `scripts/verify-hook.mjs`. The shared routing examples are in `tests/routing.json`.
 
 From the current worktree root, use `node scripts/harness-doctor` with one of these arguments:
 
@@ -8,7 +8,7 @@ From the current worktree root, use `node scripts/harness-doctor` with one of th
 - `sync` regenerates managed files. Review an unexpected file and incorporate or retire it explicitly.
 - `rules <path> ...` prints the Codex area documents for each match. Paths are relative to the caller's directory, or absolute within the worktree. Scope patterns use repository-relative forward slashes, `*`, `**`, `?`, and brace alternatives such as `src/{a,b}.ts`.
 
-The Git shell alias in each startup hook locates this worktree's root even from a nested directory. The doctor delivers a short success or diagnostic message using the client's SessionStart protocol. Keep local settings and session history outside the managed adapter trees.
+The Git shell alias in each startup hook locates this worktree's root even from a nested directory. The doctor delivers a short success or diagnostic message using the client's SessionStart protocol and forwards stdin to `scripts/verify-hook.mjs` to initialize the session baseline under `.verify/sessions/`. Managed `PreToolUse` (`commitHook`) and `Stop` (`stopHook`) hooks enforce the `dikw-web-verify` closed-loop contract across Claude Code, Codex, and Antigravity (`.verify/` is gitignored and worktree-local). Keep local settings and session history outside the managed adapter trees.
 
 The doctor protects unregistered handlers and malformed hook files in all three clients. Review the reported file before syncing. Move private hooks to local configuration or add shared hooks to the manifest and its adapters. The doctor preserves independent fields in Claude's project settings. Keep personal `CLAUDE.local.md` untracked. It and an ancestor's Claude instructions can shadow the repository's `AGENTS.md`, so the Claude startup receipt directs the agent to read it when absent.
 
@@ -16,7 +16,7 @@ Skill attachments retain their Git executable bit. On Windows, use the exact `gi
 
 ## Rule authoring guidelines
 
-Keep canonical rules under `harness/rules/` focused on hard invariants, high-risk pitfalls/prohibitions, and pointers to authoritative `docs/` or ADRs:
+Keep canonical rules under `.harness/rules/` focused on hard invariants, high-risk pitfalls/prohibitions, and pointers to authoritative `docs/` or ADRs:
 
 - Use short, scannable bullet lists — avoid single-line walls of text or narrative prose.
 - Do not embed volatile release/cohort version numbers or long incident post-mortems (keep those in `docs/`, `CHANGELOG.md`, or ADRs).

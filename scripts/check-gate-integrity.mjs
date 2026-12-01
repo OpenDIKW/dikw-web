@@ -167,18 +167,45 @@ export function countAssertions(src) {
 }
 
 const MACHINERY_PATHS = new Set([
-  "scripts/check-gate-integrity.mjs",
-  ".claude/agents/fixer.md",
+  "AGENTS.md",
+  ".harness/manifest.json",
+  ".harness/agents/fixer.md",
+  ".harness/agents/fixer.json",
   "harness/agents/fixer.md",
   "harness/agents/fixer.json",
-  "scripts/harness-doctor",
+  ".harness/rules/build-and-gates.md",
   ".agents/agents/fixer.md",
+  ".claude/agents/fixer.md",
   ".codex/agents/fixer.toml",
+  ".agents/rules/build-and-gates.md",
+  ".claude/rules/build-and-gates.md",
+  ".codex/rules/areas/build-and-gates.md",
+  ".codex/rules/default.rules",
+  ".agents/hooks.json",
+  ".claude/settings.json",
+  ".codex/hooks.json",
+  "scripts/harness-doctor",
+  "scripts/check-gate-integrity.mjs",
+  "scripts/verify-hook.mjs",
+  "scripts/verify-check.mjs",
+  "scripts/harness-doctor.test.mjs",
+  "scripts/check-gate-integrity.test.mjs",
+  "scripts/verify-hook.test.mjs",
+  "scripts/verify-check.test.mjs",
   "tests/e2e/harness.ts",
   "eslint.config.js",
   "docs/review-rubric.md",
   ".github/CODEOWNERS",
 ]);
+
+const MACHINERY_PREFIXES = [
+  ".github/workflows/",
+  ".harness/verify/",
+  ".harness/policies/",
+  ".harness/skills/dikw-web-verify/",
+  ".agents/skills/dikw-web-verify/",
+  ".claude/skills/dikw-web-verify/",
+];
 
 /**
  * Is `path` part of the gate's own enforcement machinery (any edit needs the label)?
@@ -187,7 +214,156 @@ const MACHINERY_PATHS = new Set([
  * like `vite.config.ts` — so tightening a budget doesn't require the gate-change label.
  */
 export function isMachineryPath(path) {
-  return MACHINERY_PATHS.has(path) || path.startsWith(".github/workflows/");
+  return MACHINERY_PATHS.has(path) || MACHINERY_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+/** Parse `.harness/verify/checks.json` into a normalized array of `{id, when}` entries, or null. */
+export function parseVerifyChecksConfig(src) {
+  if (!src) return null;
+  try {
+    const parsed = JSON.parse(src);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !Array.isArray(parsed.checks) ||
+      !parsed.checks.length
+    ) {
+      return null;
+    }
+    const entries = [];
+    for (const item of parsed.checks) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        typeof item.id !== "string" ||
+        !item.id.trim() ||
+        !Array.isArray(item.when) ||
+        !item.when.length ||
+        !item.when.every((p) => typeof p === "string" && p.trim())
+      ) {
+        return null;
+      }
+      entries.push({ id: item.id, when: [...item.when] });
+    }
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
+const SKIP_VERIFY_RE = /\[skip-verify:\s*([^\]\r\n]+?)\s*\]/i;
+const VERIFIED_BY_FP_RE = /^\S.*,fp:[0-9a-f]{12}$/i;
+const VERIFIED_BY_NONE_RE = /^none\s*-\s*\S.*$/i;
+const CORE_BUMP_BRANCH_RE = /^chore\/bump-dikw-core-\d+\.\d+\.\d+$/;
+
+/** Parse git trailers from a commit message using `git interpret-trailers --parse`. */
+export function parseCommitTrailers(message) {
+  if (!message || typeof message !== "string") return [];
+  const out = execFileSync("git", ["interpret-trailers", "--parse"], {
+    input: message,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const trailers = [];
+  for (const line of out.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    const eq = line.indexOf("=");
+    if (colon > 0 && (eq === -1 || colon < eq)) {
+      trailers.push({ key: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() });
+    } else if (eq > 0) {
+      trailers.push({ key: line.slice(0, eq).trim(), value: line.slice(eq + 1).trim() });
+    }
+  }
+  return trailers;
+}
+
+/**
+ * Validate per-commit `Verified-by:` trailers (or `[skip-verify: <reason>]`) with
+ * scoped bot exemptions. Trailer failures are NOT overridable by `gate-change`.
+ * @param {{
+ *   commits: Array<{sha: string, message: string, trailers?: Array<{key: string, value: string}>}>,
+ *   prAuthor?: string,
+ *   headRef?: string,
+ *   headRepo?: string,
+ *   baseRepo?: string,
+ *   changedPaths?: string[],
+ * }} input
+ */
+export function evaluateCommitTrailers(input) {
+  const commits = input?.commits || [];
+  const prAuthor = String(input?.prAuthor || "").trim();
+  const headRef = String(input?.headRef || "").trim();
+  const headRepo = String(input?.headRepo || "").trim();
+  const baseRepo = String(input?.baseRepo || "").trim();
+  const changedPaths = [...new Set(input?.changedPaths || [])];
+
+  const sameRepo =
+    (!headRepo && !baseRepo) ||
+    (Boolean(headRepo) && Boolean(baseRepo) && headRepo.toLowerCase() === baseRepo.toLowerCase());
+
+  const isDependabot =
+    sameRepo && (prAuthor === "dependabot[bot]" || prAuthor === "app/dependabot");
+  if (isDependabot) {
+    return {
+      ok: true,
+      exempted: true,
+      exemptionReason: "dependabot[bot] same-repo PR",
+      violations: [],
+    };
+  }
+
+  const isCoreBump =
+    sameRepo &&
+    (prAuthor === "github-actions[bot]" || prAuthor === "app/github-actions") &&
+    CORE_BUMP_BRANCH_RE.test(headRef) &&
+    changedPaths.length === 1 &&
+    changedPaths[0] === "scripts/live-core/harness.mjs";
+  if (isCoreBump) {
+    return {
+      ok: true,
+      exempted: true,
+      exemptionReason: `github-actions[bot] scoped core bump (${headRef}, scripts/live-core/harness.mjs only)`,
+      violations: [],
+    };
+  }
+
+  const violations = [];
+  for (const commit of commits) {
+    const sha = String(commit.sha || "");
+    const message = String(commit.message || "");
+    const skipMatch = message.match(SKIP_VERIFY_RE);
+    if (skipMatch && skipMatch[1].trim()) continue;
+
+    let trailers;
+    try {
+      trailers = Array.isArray(commit.trailers) ? commit.trailers : parseCommitTrailers(message);
+    } catch {
+      trailers = [];
+    }
+    const vbValues = trailers
+      .filter((t) => typeof t?.key === "string" && t.key.toLowerCase() === "verified-by")
+      .map((t) => String(t.value || "").trim())
+      .filter(Boolean);
+
+    const hasValidTrailer = vbValues.some(
+      (v) => VERIFIED_BY_FP_RE.test(v) || VERIFIED_BY_NONE_RE.test(v),
+    );
+    if (!hasValidTrailer) {
+      const subject = message.split(/\r?\n/, 1)[0] || "(empty)";
+      violations.push({
+        code: "missing-verified-by-trailer",
+        file: sha.slice(0, 12) || "commit",
+        detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) missing valid \`Verified-by: ...,fp:<12hex>\` or \`Verified-by: none - <reason>\` trailer (or \`[skip-verify: <reason>]\`)`,
+      });
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    exempted: false,
+    exemptionReason: null,
+    violations,
+  };
 }
 
 // --- pure evaluation ------------------------------------------------------------
@@ -378,8 +554,54 @@ export function evaluateGate(input) {
     });
   }
 
-  const overridden = violations.length > 0 && !!input.hasOverrideLabel;
-  return { ok: violations.length === 0 || overridden, overridden, violations };
+  // (f) `.harness/verify/checks.json` must not drop base checks or narrow their `when` globs.
+  const baseChecks = parseVerifyChecksConfig(input.checks?.base);
+  if (baseChecks) {
+    const headChecks = parseVerifyChecksConfig(input.checks?.head);
+    if (!headChecks) {
+      violations.push({
+        code: "verify-checks-weakened",
+        file: ".harness/verify/checks.json",
+        detail: "verify checks config removed or no longer valid",
+      });
+    } else {
+      const headById = new Map(headChecks.map((c) => [c.id, new Set(c.when)]));
+      for (const baseCheck of baseChecks) {
+        const headWhen = headById.get(baseCheck.id);
+        if (!headWhen) {
+          violations.push({
+            code: "verify-checks-weakened",
+            file: ".harness/verify/checks.json",
+            detail: `removed verify check: ${baseCheck.id}`,
+          });
+          continue;
+        }
+        const droppedGlobs = baseCheck.when.filter((g) => !headWhen.has(g));
+        if (droppedGlobs.length > 0) {
+          violations.push({
+            code: "verify-checks-weakened",
+            file: ".harness/verify/checks.json",
+            detail: `removed when glob(s) from ${baseCheck.id}: ${droppedGlobs.join(", ")}`,
+          });
+        }
+      }
+    }
+  }
+
+  // (g) PR commits must carry a valid `Verified-by:` trailer (NOT overridable by `gate-change`).
+  if (input.commitTrailers) {
+    const trailerResult = evaluateCommitTrailers(input.commitTrailers);
+    violations.push(...trailerResult.violations);
+  }
+
+  const nonOverridable = violations.filter((v) => v.code === "missing-verified-by-trailer");
+  const overridable = violations.filter((v) => v.code !== "missing-verified-by-trailer");
+  const overridden = overridable.length > 0 && !!input.hasOverrideLabel;
+  return {
+    ok: nonOverridable.length === 0 && (overridable.length === 0 || overridden),
+    overridden,
+    violations,
+  };
 }
 
 // --- git plumbing (CLI only) ----------------------------------------------------
@@ -782,6 +1004,7 @@ function main() {
     "playwright.config.ts",
     "scripts/check-bundle.mjs",
     "package.json",
+    ".harness/verify/checks.json",
   ].flatMap((path) => [mergeBase + ":" + path, "HEAD:" + path]);
   for (const { status, source, path, renamed } of changes) {
     if (
@@ -827,15 +1050,37 @@ function main() {
     ...pair(path, basePath),
   }));
 
+  const checkTrailers = process.env.GATE_CHECK_TRAILERS === "true";
+  let commitTrailers;
+  if (checkTrailers) {
+    const revList = git(["rev-list", "--no-merges", `${mergeBase}..HEAD`]).trim();
+    const shas = revList ? revList.split(/\r?\n/).filter(Boolean) : [];
+    const commits = shas.map((sha) => ({
+      sha,
+      message: git(["log", "-1", "--format=%B", sha]),
+    }));
+    const changedPaths = [...new Set(changes.flatMap(({ source, path }) => [source, path]))];
+    commitTrailers = {
+      commits,
+      prAuthor: process.env.PR_AUTHOR || "",
+      headRef: process.env.PR_HEAD_REF || "",
+      headRepo: process.env.PR_HEAD_REPO || "",
+      baseRepo: process.env.PR_BASE_REPO || "",
+      changedPaths,
+    };
+  }
+
   const result = evaluateGate({
     coverage: pair("vite.config.ts"),
     pkg: pair("package.json"),
     bundle: pair("scripts/check-bundle.mjs"),
     retries: pair("playwright.config.ts"),
+    checks: pair(".harness/verify/checks.json"),
     modifiedTests,
     deletedTests,
     machineryTouched,
     hasOverrideLabel,
+    commitTrailers,
   });
 
   if (result.violations.length === 0) {
@@ -844,7 +1089,7 @@ function main() {
   }
 
   const lines = result.violations.map((v) => `  ✖ [${v.code}] ${v.file} — ${v.detail}`);
-  if (result.overridden) {
+  if (result.ok && result.overridden) {
     console.log(
       "⚠ Gate integrity: the following weakenings were ALLOWED by the `gate-change` label:",
     );
@@ -853,12 +1098,19 @@ function main() {
     process.exit(0);
   }
 
+  const nonOverridable = result.violations.filter((v) => v.code === "missing-verified-by-trailer");
   console.error("✖ Gate integrity FAILED — the verification itself was weakened:");
   console.error(lines.join("\n"));
-  console.error(
-    "\nFix the code so the existing checks pass, instead of weakening them. If the change is a" +
-      "\ndeliberate, reviewed decision, a maintainer can add the `gate-change` label to the PR.",
-  );
+  if (nonOverridable.length > 0 && hasOverrideLabel) {
+    console.error(
+      "\nNote: missing `Verified-by:` commit trailers CANNOT be overridden by the `gate-change` label.",
+    );
+  } else {
+    console.error(
+      "\nFix the code so the existing checks pass, instead of weakening them. If the change is a" +
+        "\ndeliberate, reviewed decision, a maintainer can add the `gate-change` label to the PR.",
+    );
+  }
   process.exit(1);
 }
 

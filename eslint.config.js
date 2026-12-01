@@ -94,6 +94,7 @@ export default tseslint.config(
       "test-results/**",
       ".agent-sessions/**",
       ".tmp/**",
+      ".verify/**",
     ],
   },
   js.configs.recommended,

@@ -29,3 +29,5 @@ vite*.log
 
 # impeccable critique snapshots (local evaluation history, per-run)
 .impeccable/critique/
+# Local verification runtime state (stamps, sessions, proofs, evidence)
+/.verify/

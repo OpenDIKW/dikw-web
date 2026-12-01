@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -202,6 +203,11 @@ jobs:
         env:
           GATE_BASE_REF: ${{ github.event.pull_request.base.sha }}
           GATE_HAS_OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'gate-change') }}
+          GATE_CHECK_TRAILERS: "true"
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
         run: |
           base_script="$(mktemp "${RUNNER_TEMP:-/tmp}/check-gate-integrity.XXXXXX.mjs")"
           trap 'rm -f "$base_script"' EXIT

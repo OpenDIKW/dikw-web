@@ -2,6 +2,7 @@
   "skills": {
     "dikw-web-delivery-workflow": "The end-to-end dikw-web delivery loop, from request to merged PR. Use for any behavior change in this repo (feature, fix, refactor that changes behavior). Runs clarify → TDD → simplify → deterministic verify → browser verify → tiered review → doc sync → final gate + PR → watch CI and merge, and stops only on its block signals. Skip only for trivial edits (typo, comment, one-line refactor).",
     "dikw-web-smoke-core": "Smoke-test dikw-web's consumed /v1 contract against a LIVE dikw-core. Use when a real core is reachable and you need to confirm the contract hasn't drifted — before a demo, after a dikw-core version bump, or whenever a change touches the shape of core data the app reads. Fills the gap that the e2e suite (which mocks /v1 entirely) cannot cover.",
+    "dikw-web-verify": "The 5-step closed-loop verification workflow (Done means proven) — run scripts/verify-check.mjs, evaluate .harness/verify/checks.json via scripts/verify-hook.mjs triggers, run layered real-system QA (dikw-web-verify-frontend for UI, live HTTP/SSE for server/sidecar, dikw-web-smoke-core for /v1 changes) with raw proof under .verify/proof/<fp12>/, author fingerprint-bound .verify/evidence.md, and validate with scripts/verify-hook.mjs evidence-check before stopping or committing.",
     "dikw-web-verify-frontend": "Verify dikw-web UI changes end-to-end in a real browser before responding. Use whenever a page, component, route, typography, CSS, or design-token change is made (anything under src/pages, src/components, src/styles.css, or packages/web-ui). Two-pass loop — behavior, then the UI rubric — in light and dark mode, plus a measured a11y and perf pass when the DevTools MCP server is available.",
     "dikw-web-watch-ci": "Watch a dikw-web PR's CI to green and merge it — the executable form of delivery-loop step 9. Use after gh pr create to monitor checks + review prose, route real failures to a fresh-context fixer, rerun an infrastructure failure at most once, and squash-merge only once CI is green AND the independent review has actually landed. Bounded by a max-rounds fuse and a same-failure circuit breaker."
   },
@@ -33,6 +34,7 @@
       "docs/deployment.md"
     ],
     "build-and-gates": [
+      "AGENTS.md",
       "package.json",
       "packages/*/package.json",
       "vite.config.ts",
@@ -40,10 +42,11 @@
       "eslint.config.js",
       ".npmrc",
       "scripts/{check-bundle,check-gate-integrity,loop-log,install-scripts}*",
+      "scripts/verify-{hook,check}*",
       "scripts/*{shared,package,registry}*.mjs",
       "scripts/harness-doctor",
       "scripts/live-core/**",
-      "harness/agents/fixer.{md,json}",
+      ".harness/**",
       ".{claude,agents}/agents/fixer.md",
       ".codex/agents/fixer.toml",
       "tests/**",
@@ -90,5 +93,79 @@
   "sessionStart": {
     "name": "harness-doctor",
     "command": "node scripts/harness-doctor"
+  },
+  "commitHook": {
+    "claude": [
+      {
+        "matcher": "^(Bash|Edit|MultiEdit|Write|NotebookEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs claude-pretool\" dikw-verify",
+            "statusMessage": "Checking commit verification stamp"
+          }
+        ]
+      }
+    ],
+    "codex": [
+      {
+        "matcher": "^(Bash|exec_command|shell_command|apply_patch|Edit|Write)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs codex-pretool\" dikw-verify"
+          }
+        ]
+      }
+    ],
+    "antigravity": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs antigravity-pretool\" dikw-verify"
+          }
+        ]
+      },
+      {
+        "matcher": "^(write_file|edit_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-verify=!node scripts/verify-hook.mjs antigravity-pretool\" dikw-verify"
+          }
+        ]
+      }
+    ]
+  },
+  "stopHook": {
+    "claude": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-stop=!node scripts/verify-hook.mjs claude-stop || true\" dikw-stop",
+            "statusMessage": "Checking verification evidence before stopping"
+          }
+        ]
+      }
+    ],
+    "codex": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-stop=!node scripts/verify-hook.mjs codex-stop || true\" dikw-stop"
+          }
+        ]
+      }
+    ],
+    "antigravity": [
+      {
+        "type": "command",
+        "command": "git -c \"alias.dikw-stop=!node scripts/verify-hook.mjs antigravity-stop || true\" dikw-stop"
+      }
+    ]
   }
 }

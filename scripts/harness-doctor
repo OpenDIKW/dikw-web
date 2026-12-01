@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Project-local agent adapters. Only Node built-ins are needed, even on a fresh clone.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 const command = "node scripts/harness-doctor";
@@ -87,27 +88,100 @@ function matches(path, pattern) {
   return new RegExp("^" + regex + "$", "u").test(path);
 }
 
+function validateVerifyChecks(root) {
+  const path = safePath(root, ".harness/verify/checks.json");
+  if (!existsSync(path) || !lstatSync(path).isFile()) {
+    throw new Error("missing .harness/verify/checks.json");
+  }
+  let data;
+  try {
+    data = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error("invalid .harness/verify/checks.json: invalid JSON");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("invalid .harness/verify/checks.json: top-level must be an object");
+  }
+  const { checks } = data;
+  if (!Array.isArray(checks) || !checks.length) {
+    throw new Error("invalid .harness/verify/checks.json: checks must be a non-empty list");
+  }
+  const seen = new Set();
+  for (let index = 0; index < checks.length; index++) {
+    const entry = checks[index];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`invalid .harness/verify/checks.json: checks[${index}] must be an object`);
+    }
+    const checkId = entry.id;
+    if (typeof checkId !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(checkId)) {
+      throw new Error(`invalid .harness/verify/checks.json: invalid id at checks[${index}]`);
+    }
+    if (seen.has(checkId)) {
+      throw new Error(`invalid .harness/verify/checks.json: duplicate id ${quote(checkId)}`);
+    }
+    seen.add(checkId);
+    const { when } = entry;
+    if (!Array.isArray(when) || !when.length) {
+      throw new Error(`invalid .harness/verify/checks.json: missing when for ${quote(checkId)}`);
+    }
+    for (const pattern of when) {
+      if (typeof pattern !== "string") {
+        throw new Error(
+          `invalid .harness/verify/checks.json: non-string pattern in ${quote(checkId)}`,
+        );
+      }
+      expand(pattern);
+    }
+    for (const field of ["check", "why"]) {
+      const value = entry[field];
+      if (typeof value !== "string" || !value.trim()) {
+        throw new Error(
+          `invalid .harness/verify/checks.json: missing ${field} for ${quote(checkId)}`,
+        );
+      }
+    }
+  }
+}
+
 function hookFiles(spec) {
   const entry = spec.sessionStart;
   if (entry.name !== "harness-doctor" || entry.command !== command) {
-    throw new Error("invalid sessionStart declaration in harness/manifest.json");
+    throw new Error("invalid sessionStart declaration in .harness/manifest.json");
   }
-  const makeHook = (client) => ({
-    type: "command",
-    command: 'git -c "alias.dikw-doctor=!' + command + " session-start " + client + '" dikw-doctor',
-    ...(client === "claude" && { statusMessage: "Checking repository harness" }),
-  });
-  const event = (client) => ({
-    hooks: { SessionStart: [{ matcher: "startup|fork", hooks: [makeHook(client)] }] },
-  });
-  return new Map([
-    [".claude/settings.json", jsonFile(event("claude"))],
-    [".codex/hooks.json", jsonFile(event("codex"))],
-    [".agents/hooks.json", jsonFile({ [entry.name]: { SessionStart: [makeHook("antigravity")] } })],
-  ]);
+  const outputs = new Map();
+  const targets = [
+    ["claude", ".claude/settings.json"],
+    ["codex", ".codex/hooks.json"],
+    ["antigravity", ".agents/hooks.json"],
+  ];
+  for (const [client, file] of targets) {
+    // Git executes shell aliases from the worktree root, including in subdirectories.
+    const hook = {
+      type: "command",
+      command:
+        'git -c "alias.dikw-doctor=!' + command + " session-start " + client + '" dikw-doctor',
+      ...(client === "claude" && { statusMessage: "Checking repository harness" }),
+    };
+    const extra = spec.commitHook?.[client];
+    const stopExtra = spec.stopHook?.[client];
+    let config;
+    if (client === "antigravity") {
+      config = { [entry.name]: { SessionStart: [hook] } };
+      if (extra) config["verify-before-commit"] = { PreToolUse: extra };
+      if (stopExtra) config["verify-before-stop"] = { Stop: stopExtra };
+    } else {
+      const events = { SessionStart: [{ matcher: "startup|fork", hooks: [hook] }] };
+      if (extra) events.PreToolUse = extra;
+      if (stopExtra) events.Stop = stopExtra;
+      config = { hooks: events };
+    }
+    outputs.set(file, jsonFile(config));
+  }
+  return outputs;
 }
 
 function expected(root, spec) {
+  validateVerifyChecks(root);
   const outputs = hookFiles(spec);
   const read = (key) => readFileSync(safePath(root, key), "utf8").replaceAll("\r\n", "\n");
   for (const folder of ["skills", "rules", "agents"]) {
@@ -115,13 +189,13 @@ function expected(root, spec) {
     if (!names.length || names.some((n) => !/^[a-z0-9][a-z0-9-]*$/.test(n))) {
       throw new Error("invalid " + folder + " catalog");
     }
-    const entries = readdirSync(safePath(root, "harness/" + folder)).sort();
+    const entries = readdirSync(safePath(root, ".harness/" + folder)).sort();
     const registry = names.map((n) => (folder === "skills" ? n : n + ".md"));
     if (folder === "agents") registry.push(...names.map((n) => n + ".json"));
     registry.sort();
     if (quote(registry) !== quote(entries)) {
       throw new Error(
-        "harness/" +
+        ".harness/" +
           folder +
           " differs from manifest: " +
           [
@@ -132,7 +206,7 @@ function expected(root, spec) {
     }
   }
   for (const [name, description] of Object.entries(spec.skills)) {
-    const prefix = "harness/skills/" + name;
+    const prefix = ".harness/skills/" + name;
     const body = read(prefix + "/SKILL.md");
     if (!description || !body.trim()) throw new Error("empty skill: " + name);
     for (const key of files(root, prefix)) {
@@ -147,7 +221,7 @@ function expected(root, spec) {
   for (const [name, patterns] of Object.entries(spec.rules)) {
     if (!Array.isArray(patterns) || !patterns.length)
       throw new Error("missing rule scope: " + name);
-    const body = read("harness/rules/" + name + ".md");
+    const body = read(".harness/rules/" + name + ".md");
     if (!body.trim()) throw new Error("empty rule: " + name);
     // Antigravity compares selectors against absolute file paths.
     const globs = patterns
@@ -164,8 +238,8 @@ function expected(root, spec) {
     outputs.set(`.codex/rules/areas/${name}.md`, body);
   }
   for (const name of spec.agents) {
-    const role = JSON.parse(read("harness/agents/" + name + ".json"));
-    const body = read("harness/agents/" + name + ".md");
+    const role = JSON.parse(read(".harness/agents/" + name + ".json"));
+    const body = read(".harness/agents/" + name + ".md");
     if (!body.trim() || typeof role.description !== "string" || !role.description.trim()) {
       throw new Error("empty role instructions or description: " + name);
     }
@@ -188,13 +262,13 @@ function expected(root, spec) {
       `name = ${quote(name)}\ndescription = ${quote(role.description)}\ndeveloper_instructions = ${quote(body)}\n`,
     );
   }
-  for (const source of files(root, "harness/policies")) {
-    const name = source.slice("harness/policies/".length);
+  for (const source of files(root, ".harness/policies")) {
+    const name = source.slice(".harness/policies/".length);
     if (!/^[a-z0-9-]+\.rules$/.test(name)) throw new Error("invalid policy filename: " + source);
     outputs.set(".codex/rules/" + name, read(source));
   }
   if (!outputs.get(".codex/rules/default.rules")?.trim()) {
-    throw new Error("missing or empty harness/policies/default.rules");
+    throw new Error("missing or empty .harness/policies/default.rules");
   }
   return outputs;
 }
@@ -233,7 +307,7 @@ function windowsExecIndex(root) {
   if (process.platform !== "win32") return;
   const records = execFileSync(
     "git",
-    ["ls-files", "--stage", "-z", "--", "harness/skills", ".claude/skills", ".agents/skills"],
+    ["ls-files", "--stage", "-z", "--", ".harness/skills", ".claude/skills", ".agents/skills"],
     { cwd: root, encoding: "utf8" },
   );
   return new Set(
@@ -368,7 +442,7 @@ function inspect(root, spec, sync) {
     const actual = current && comparable(key, current);
     const wanted = comparable(key, content);
     const skill = /^\.(?:agents|claude)\/skills\/(.+)$/.exec(key);
-    const mode = skill ? skillMode(root, "harness/skills/" + skill[1], index) : undefined;
+    const mode = skill ? skillMode(root, ".harness/skills/" + skill[1], index) : undefined;
     const modeChanged = mode !== undefined && ((mode ^ skillMode(root, key, index)) & 0o100) !== 0;
     const sameContent = actual?.equals(wanted);
     if (sameContent && !modeChanged) continue;
@@ -382,6 +456,60 @@ function inspect(root, spec, sync) {
     }
   }
   return problems;
+}
+
+function resolveRoot() {
+  const scriptRoot = resolve(dirname(realpathSync.native(fileURLToPath(import.meta.url))), "..");
+  try {
+    const gitRoot = realpathSync.native(
+      execFileSync("git", ["rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim(),
+    );
+    if (gitRoot === scriptRoot) return gitRoot;
+    const manifestPath = join(gitRoot, ".harness/manifest.json");
+    if (existsSync(manifestPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+        if (parsed?.sessionStart?.command === command) return gitRoot;
+      } catch {
+        // Ignore foreign/malformed manifest when invoked across workspaces.
+      }
+    }
+  } catch {
+    // Not inside a Git worktree; fall back to script's repository root.
+  }
+  if (existsSync(join(scriptRoot, ".harness/manifest.json"))) {
+    return scriptRoot;
+  }
+  return realpathSync.native(
+    execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim(),
+  );
+}
+
+function readSessionStartStdin() {
+  if (process.stdin.isTTY) return "{}";
+  try {
+    const raw = readFileSync(0, "utf8");
+    return raw.trim() ? raw : "{}";
+  } catch {
+    return "{}";
+  }
+}
+
+function forwardSessionStart(root, client, rawStdin) {
+  const verifyHook = join(root, "scripts/verify-hook.mjs");
+  if (!existsSync(verifyHook)) return;
+  try {
+    spawnSync(process.execPath, [verifyHook, "--repo-root", root, `${client}-session-start`], {
+      input: rawStdin,
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: 5000,
+    });
+  } catch {
+    // Best-effort baseline initialization; never alter harness-doctor's receipt.
+  }
 }
 
 function main(args) {
@@ -398,16 +526,17 @@ function main(args) {
     );
     return 2;
   }
+  const rawStdin = client ? readSessionStartStdin() : "";
+  let root;
   let problems;
   try {
-    const root = realpathSync.native(
-      execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim(),
-    );
-    const spec = JSON.parse(readFileSync(safePath(root, "harness/manifest.json"), "utf8"));
+    root = resolveRoot();
+    const spec = JSON.parse(readFileSync(safePath(root, ".harness/manifest.json"), "utf8"));
     if (action === "rules") {
       const cwd = realpathSync.native(process.cwd());
+      const baseDir = cwd === root || cwd.startsWith(root + sep) ? cwd : root;
       const paths = params.map((p) => {
-        const local = relative(root, resolve(cwd, p.replaceAll("\\", "/")));
+        const local = relative(root, resolve(baseDir, p.replaceAll("\\", "/")));
         if (local === ".." || local.startsWith(".." + sep) || isAbsolute(local)) {
           throw new Error("path outside worktree: " + p);
         }
@@ -427,11 +556,12 @@ function main(args) {
   let message = problems.length
     ? "harness-doctor: FAIL\n" +
       problems.join("\n") +
-      "\nReconcile sources in harness/, then run " +
+      "\nReconcile sources in .harness/, then run " +
       command +
       " sync and check."
     : "harness-doctor: OK";
   if (client) {
+    if (root) forwardSessionStart(root, client, rawStdin);
     if (client === "claude") {
       message +=
         "\nIf this worktree's AGENTS.md is missing from your project instructions, read it before working.";

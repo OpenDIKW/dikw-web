@@ -29,7 +29,7 @@ Input: the PR number `<N>` from `gh pr create`. Read everything else from `gh`.
    - **Only infrastructure jobs failed, first time on this PR:** rerun just those jobs with `gh run rerun <run-id> --job <job-id>` (`gh run view <run-id> --json jobs` lists the ids). Do not use `--failed`: it also reruns failed test jobs. Log `flake_rerun`, go back to step 1. **Once only.**
    - **A test job failed too:** do not rerun. It is a real failure.
    - **Anything else:** a real failure. Continue to step 4.
-4. **Check the brakes before dispatch.** For every real failure, including test failures, stop if the same job failed twice with the same cause or if three fix rounds have already been pushed. Return the failing command and evidence to the maintainer. Otherwise give the command and `--log-failed` output to the **`fixer`** agent (`harness/agents/fixer.md`).
+4. **Check the brakes before dispatch.** For every real failure, including test failures, stop if the same job failed twice with the same cause or if three fix rounds have already been pushed. Return the failing command and evidence to the maintainer. Otherwise give the command and `--log-failed` output to the **`fixer`** agent (`.harness/agents/fixer.md`).
    It did not write the code, and it may not weaken tests (the `gate-integrity` job also blocks that). Log `fixer` with the one-line root cause it reports.
 5. **Push and re-evaluate.** Commit the fix and push. CodeRabbit and CI re-evaluate the new SHA.
    Count this completed fix round, then return to step 1 to check the new head. The third push still gets checked.

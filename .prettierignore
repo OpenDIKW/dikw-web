@@ -6,6 +6,7 @@ playwright-report
 test-results
 .agent-sessions
 .tmp
+.verify
 
 # Lockfile is tool-owned
 package-lock.json
