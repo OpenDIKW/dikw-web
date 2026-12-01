@@ -9,7 +9,8 @@ Refs: `docs/agent.md`, `docs/observability.md`, `packages/web-server/README.md`,
 
 - **Runtime & profiles**:
   - Dev: `@opendikw/web-server/vite` `createApplicationPlugins()`; prod: `/runtime` `createWebRuntime` from `server/agent/standalone.ts` (app owns listen/signals; factory owns SQLite/jobs + idempotent `close()`).
-  - Entry-fixed `workbench`/`mbweb` profiles: `mbweb` precedes Vite proxy/sidecars, requires OIDC + public `DIKW_WEB_CORE_ID` in prod, denies maintenance/unknown APIs, isolates secrets/cookies/DBs/ADK app names.
+  - Entry-fixed `workbench`/`mbweb` profiles: `mbweb` precedes Vite proxy/sidecars, requires OIDC + public `DIKW_WEB_CORE_ID` in prod, denies maintenance/unknown APIs, and scopes cookie/ADK app names.
+  - Deployment isolation (not profile-enforced): run each application's BFF in a separate process with its own OIDC client, session secret, `DIKW_AGENT_SESSIONS_DIR`, and volume (shared Core KB remains shared).
 - **Frozen contracts**:
   - `/agent/*` runs Google ADK (`MiniMaxLlm` Anthropic-compatible default, or server-only `ModelResolver` in OIDC + `validateSession`) on `.agent-sessions/agent.sqlite` (`DatabaseSessionService`, no JSON migration).
   - Freeze `/agent/*` routes, `AgentStreamEvent` NDJSON wire shape, and `AgentSession` DTO.
@@ -21,5 +22,5 @@ Refs: `docs/agent.md`, `docs/observability.md`, `packages/web-server/README.md`,
   - Destructive core maintenance requires proposal + explicit confirmation (never auto-execute).
   - Keep right-rail sources/tool events session-accumulated (not per-turn); filter `CompactedEvent` from history (`projectMessages`).
 - **Logging & OTel**:
-  - Log via `createLogger(scope)` (`packages/web-server/src/shared/logger.ts`), never `console.*`; redact `key|token|auth|secret|password|credential`; `Error` logs class + transport `code` only (no `message`/stack, except startup config unreachable by provider errors).
+  - Log via `createLogger(scope)` (`packages/web-server/src/shared/logger.ts`), never `console.*`; redact `key|token|auth|secret|password|credential`; `Error` logs class + allowlisted `safeErrorParts` `code` only (drop unknown `code`, `message`, stack; startup config excepted).
   - `#trace` reads ephemeral `SpanKind.INTERNAL` spans from `SpanStore` (`ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false`); `SERVER` + query-redacted `CLIENT` spans (`registerOutboundInstrumentation`, if OTLP trace endpoint set) export via OTLP only.

@@ -14,11 +14,11 @@ Refs: `docs/adr/0006-oidc-auth-bff.md`, `docs/deployment.md`.
   - `sessionStore.ts` (`auth.sqlite`) stores SHA-256 session-id hashes + AES-256-GCM sealed records; tokens and login `iat` stay server-only.
   - Renewable sessions extend idle TTL (`sessionTtlSeconds`) capped at original sign-in + `sessionMaxSeconds` (non-renewable sessions keep a fixed TTL).
   - Refresh grants are single-flight per session: enforce `sub`, delete (`401`) on `invalid_grant`, return `503` retaining session on transient faults; late callbacks never revive deleted/expired sessions or overwrite rotated credentials.
-  - Keep `server/auth/casdoor.ts` (`validateSession`) server-only and workbench-owned.
+  - Optional `validateSession` (e.g. workbench-owned, server-only `server/auth/casdoor.ts`) runs on **every protected request** (even between refreshes) to enforce current role/revocation (`401`/`403`; transient faults → `503` keeping session).
 - **Roles & isolation**:
   - Viewer writes allowlist in `requiredRole()`: `POST /v1/retrieve`, `POST /v1/doc/search`; other non-GET `/v1/*`, `/web/mineru/*`, and proposal `confirm` require `editor` (update `roles.ts` + `roles.test.ts` together).
   - Agent routes scope via `AdkSessionStore.forUser("oidc:" + sub)` (`404` foreign/missing; `serverCore` ignores `coreUrl`/`token`; `DIKW_WEB_AUTH_LEGACY_SESSIONS_OWNER` does a read-time merge of `demo` sessions, writing continues/renames/deletes back to the original owner).
-  - `/web/*` jobs enforce `<family>` + owner `sub` (`404` otherwise) under the 16-job cap.
+  - `/web/*` jobs enforce `<family>` + owner `sub` (`404` otherwise) under the process-wide cap of 16 live (`pending`/`running`) jobs across families/owners (terminal records excluded).
 - **Browser fail-closed**:
   - `loadAuth()` (`GET /web/auth/me`, 5s cap) treats `{ enabled: false }`, `404`, and non-JSON HTML fallbacks as auth-off; 5xx, timeout, unreachable, or `enabled: true` with missing/unusable role throws `AuthProbeError` → `StartupError` (fail-closed).
   - Auth-mode SPA uses same-origin empty URL/token, hides viewer-forbidden controls, redirects `/v1|/agent|/web` `401` to login once.
