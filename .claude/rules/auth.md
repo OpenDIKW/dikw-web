@@ -16,19 +16,21 @@ Refs: `docs/adr/0006-oidc-auth-bff.md`, `docs/deployment.md`.
 
 - **Activation & routing**:
   - `DIKW_WEB_AUTH_MODE=oidc` enables standalone BFF (`npm run dev` never authenticates; unset keeps auth-off).
-  - In `packages/web-server/src/agent/requestRouter.ts`, only `/healthz` (and workbench static shell for legacy backup) bypasses `gate.ts`; keep `/v1`, `/agent`, `/web`, and new APIs gated.
+  - In shared `packages/web-server/src/agent/requestRouter.ts`, only `/healthz` bypasses `gate.ts`; keep `/v1`, `/agent`, `/web`, and new APIs gated.
+  - Only the public workbench's `server/agent/workbenchHandler.ts` (`createWorkbenchHandler`) serves its allowlisted static shell/branding before calling the shared runtime (for `#mb-web` backup); never move that bypass into `requestRouter.ts`.
 - **Gate, CSRF & caching**:
   - `oidc.ts`: Auth Code + PKCE S256, `state`/`nonce`/`iss`/`aud`/`exp`/`azp`, JWKS (`enableNonRepudiationChecks`).
   - Signed-out loads redirect via CSP-hashed script keeping `pathname + search + hash`; unsafe methods require exact `Origin === DIKW_WEB_PUBLIC_URL`.
   - Admitted responses default `Cache-Control: no-store`; `coreProxy.ts` streams `/v1/*` with `DIKW_SERVER_TOKEN`, sets `Cache-Control: private`, maps Core `401` → `502 core_auth_failed`. Logout without IdP end-session URL lands on `/web/auth/signed-out`, never `/`.
 - **Sealed & renewable sessions**:
   - `sessionStore.ts` (`auth.sqlite`) stores SHA-256 session-id hashes + AES-256-GCM sealed records; tokens and login `iat` stay server-only.
-  - Sliding idle/max/refresh is single-flight per session: enforce `sub`, delete (`401`) on `invalid_grant`, return `503` retaining session on transient faults; late callbacks never revive deleted/expired sessions or overwrite rotated credentials.
+  - Renewable sessions extend idle TTL (`sessionTtlSeconds`) capped at original sign-in + `sessionMaxSeconds` (non-renewable sessions keep a fixed TTL).
+  - Refresh grants are single-flight per session: enforce `sub`, delete (`401`) on `invalid_grant`, return `503` retaining session on transient faults; late callbacks never revive deleted/expired sessions or overwrite rotated credentials.
   - Keep `server/auth/casdoor.ts` (`validateSession`) server-only and workbench-owned.
 - **Roles & isolation**:
   - Viewer writes allowlist in `requiredRole()`: `POST /v1/retrieve`, `POST /v1/doc/search`; other non-GET `/v1/*`, `/web/mineru/*`, and proposal `confirm` require `editor` (update `roles.ts` + `roles.test.ts` together).
-  - Agent routes scope via `AdkSessionStore.forUser("oidc:" + sub)` (`404` foreign/missing; `serverCore` ignores `coreUrl`/`token`; `DIKW_WEB_AUTH_LEGACY_SESSIONS_OWNER` merges `demo` read-only).
+  - Agent routes scope via `AdkSessionStore.forUser("oidc:" + sub)` (`404` foreign/missing; `serverCore` ignores `coreUrl`/`token`; `DIKW_WEB_AUTH_LEGACY_SESSIONS_OWNER` does a read-time merge of `demo` sessions, writing continues/renames/deletes back to the original owner).
   - `/web/*` jobs enforce `<family>` + owner `sub` (`404` otherwise) under the 16-job cap.
 - **Browser fail-closed**:
-  - `loadAuth()` (`GET /web/auth/me`, 5s cap) fails closed: 5xx/timeout/unreachable or missing role throws `AuthProbeError` → `StartupError`, never guessing auth-off.
+  - `loadAuth()` (`GET /web/auth/me`, 5s cap) treats `{ enabled: false }`, `404`, and non-JSON HTML fallbacks as auth-off; 5xx, timeout, unreachable, or `enabled: true` with missing/unusable role throws `AuthProbeError` → `StartupError` (fail-closed).
   - Auth-mode SPA uses same-origin empty URL/token, hides viewer-forbidden controls, redirects `/v1|/agent|/web` `401` to login once.

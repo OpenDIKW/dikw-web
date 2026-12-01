@@ -30,7 +30,7 @@ Refs: `docs/core-contract.md`, `docs/graph-view.md`, `docs/observability.md`, `d
   - Settings buffers URL/token, commits `localStorage` (`dikw-web.*`) on Save, Clear resets immediately; never show raw tokens in UI.
 - **Runtime `public/config.json` (branding & RUM)**:
   - Gitignored (`public/config.example.json` keeps `telemetry.endpoint` empty); missing/malformed falls back to `OpenDIKW`. Only brand text/tab title configurable (`breadcrumbRoot`, `brandSubtitle`, `/opendikw-avatar.png` fixed).
-  - Browser RUM (`initBrowserOtel.ts`, `service.name=dikw-web-browser`): default-off, lazy chunk, `traceparent` on same-origin `/agent` + `/web` only (no cross-origin `/v1` or collector), redacts query/ids (`redactBrowserUrl`), omits `zone.js`.
+  - Browser RUM (`initBrowserOtel.ts`, `service.name=dikw-web-browser`): default-off, lazy chunk, `traceparent` on same-origin requests (incl. proxied `/v1`; never collector or cross-origin Core), redacts query/ids (`redactBrowserUrl`), omits `zone.js`.
 - **Legacy `#mb-web` (`src/Root.tsx`)**:
   - Case-insensitive `#MB-Web`/`#/mb-web` lazily mounts read-only JSON backup (`LegacyMbMigration.tsx`) with zero auth probes/Core calls, never exporting credentials/cache or deleting old data.
   - `mbWebUrl` allows fixed HTTP(S) URLs without credentials/query/fragment; returning runs fail-closed auth probe.
