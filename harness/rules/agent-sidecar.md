@@ -11,7 +11,9 @@ Refs: `docs/agent.md`, `docs/observability.md`, `packages/web-server/README.md`,
   - `/agent/*` runs Google ADK (`MiniMaxLlm` Anthropic-compatible default, or server-only `ModelResolver` in OIDC + `validateSession`) on `.agent-sessions/agent.sqlite` (`DatabaseSessionService`, no JSON migration).
   - Freeze `/agent/*` routes, `AgentStreamEvent` NDJSON wire shape, and `AgentSession` DTO.
 - **Core connection & local files**:
-  - Auth-off `/agent/*` uses request `coreUrl` (`400` if missing); never fall back to `.env.local` or leak `DIKW_AGENT_*` via `VITE_*`, browser, tests, or screenshots.
+  - Auth-off `/agent/*` scopes each browser via HttpOnly `dikw_client` cookie (`anon:<id>` minted on `POST /agent/sessions`, never sharing `demo`); `requirePrincipal` keeps server-held provider keys unused (`401 auth_required`) when unauthenticated.
+  - Auth-off requires an origin-only HTTP(S) `coreUrl` (`validateAndNormalizeHttpUrl`, no path/query/fragment; `400` if missing/invalid) on `POST /agent/sessions/{id}/messages` and `POST /agent/sessions/{id}/proposals/{pid}/confirm` only (`GET /agent/sessions` needs none).
+  - Never fall back to `.env.local` for `coreUrl` or leak `DIKW_AGENT_*` via `VITE_*`, browser, tests, or screenshots.
   - Never commit `.agent-sessions/`, `.tmp/`, `coverage/`, `dist/`, `dist-server/`, `test-results/`, `playwright-report/`.
 - **Behavior & UI**:
   - Brand-neutral prompt; prefer core retrieval, falling back to sidecar-only `web_search` (Tavily) / `web_fetch` (Jina) only when core cannot answer.

@@ -26,5 +26,5 @@ Refs: `docs/adr/0003-bilingual-reading.md`, `docs/adr/0004-source-import-normali
   - `DikwClient.importBundle` preflights source/attachment collisions and warns on duplicate body hashes.
 - **Translation reliability**:
   - Stream MiniMax batches (`splitIntoBatches`) via `BLOCK_SEP` **delimiter** protocol (never JSON — breaks LaTeX/quotes); retries in `translatorClient.ts`.
-  - Halve count mismatches to singletons (any target); for **Chinese targets only**, `repairBlocks` re-asks untranslated (≥ 6 EN words, no CJK), verbatim-echoed, or `> 2×` oversized (> 60 chars) once, falling back to source if still echoed/oversized.
+  - Halve count mismatches to singletons (any target); for **Chinese targets only**, `repairBlocks` re-asks untranslated (≥ 6 EN words, no CJK) or `≥ 60`-char trimmed-source blocks that verbatim-echo source or expand `> 2×` once, falling back to source if still failing.
   - `repinWikilinks` preserves `[[target|label]]` targets by order; bump `TRANSLATE_VERSION` (`dikw-translate-cache`, 7d TTL) on logic changes.
