@@ -132,25 +132,37 @@ const PROOF_PATH_RE = /(?:\.\/)?\.verify\/proof\/[^\s`'"<>)\],;]+/g;
 const BACKTICK_TOKEN_RE = /`([^`\r\n]+)`/g;
 const IMAGE_PROOF_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
 
-const RUNTIME_UI_PATTERNS = ["src/**", "packages/web-ui/**", "public/**"];
-const RUNTIME_CORE_PATTERNS = [
+export const RUNTIME_UI_PATTERNS = [
+  "src/{App,Root,main}.{ts,tsx}",
+  "src/styles.css",
+  "src/{components,pages,state,utils,config,migrations,telemetry}/**",
+  "packages/web-ui/src/**",
+  "packages/web-ui/styles/**",
+  "public/**",
+];
+export const RUNTIME_CORE_PATTERNS = [
   "packages/web-client/src/core/**",
   "packages/web-client/src/types/index.ts",
-  "packages/web-server/src/agent/tools.ts",
-  "packages/web-server/src/agent/adkTools.ts",
+  "packages/web-server/src/agent/{tools,adkTools,http,requestRouter}.ts",
+  "packages/web-server/src/auth/{coreProxy,roles}.ts",
+  "packages/web-server/src/runtime/profile.ts",
+  "packages/web-ui/src/reader/markdown-runtime.ts",
+  "src/pages/{GraphPage,OverviewPage,WikiPage,WisdomPage}.tsx",
+  "src/utils/links.ts",
   "docs/core-contract.md",
   "scripts/smoke-core.mjs",
   "scripts/live-core/**",
   "tests/e2e/fixtures.ts",
   "tests/e2e/mockApi.ts",
   "tests/e2e/fixtures/**",
+  "tests/fixtures/**",
 ];
 const RUNTIME_SERVER_PATTERNS = ["server/**", "packages/web-server/**", "packages/web-client/**"];
 
 const LAYER_MARKER_RE = {
   ui: /\b(?:ui|browser|playwright|light|dark|screenshot)\b/i,
-  server: /\b(?:server|http|sse|curl|sidecar|bff|api)\b/i,
-  core: /\b(?:core|smoke:core|live:verify|\/v1)\b/i,
+  server: /\b(?:http|sse|curl|fetch|sidecar|bff|127\.0\.0\.1|localhost)\b/i,
+  core: /(?:\b(?:smoke:core|smoke-core|live:verify|live-core|dikw-core)\b|\/v1(?:\/|\b))/i,
 };
 
 const SEPARATOR_CHARS = new Set([";", "&", "|", "\n"]);
@@ -1276,6 +1288,7 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   let hasInclude = false;
   let hasPatch = false;
   let hasInteractive = false;
+  let hasPathspecFromFile = false;
   let hasUnknownFlag = false;
   const pathspecs = [];
 
@@ -1375,6 +1388,16 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
       idx += 1;
       continue;
     }
+    if (tok === "--pathspec-from-file") {
+      hasPathspecFromFile = true;
+      idx += 2;
+      continue;
+    }
+    if (tok.startsWith("--pathspec-from-file=")) {
+      hasPathspecFromFile = true;
+      idx += 1;
+      continue;
+    }
     if (tok.startsWith("--")) {
       if (COMMIT_LONG_VALUE_FLAGS.has(tok)) {
         idx += 2;
@@ -1432,7 +1455,12 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
   }
 
   const isPreview = (dryRun || statusFormat !== null || useNull) && !hasUnknownFlag;
-  const cleanMode = !hasUnknownFlag && !hasPatch && !hasInteractive;
+  const cleanMode = !hasUnknownFlag && !hasPatch && !hasInteractive && !hasPathspecFromFile;
+  const ambiguousSelection =
+    !cleanMode ||
+    hasInclude ||
+    hasPathspecFromFile ||
+    (hasShellRedirection && pathspecs.length > 0);
   const commitAllFlag = cleanMode && hasAll;
   const confirmedPathspecs =
     cleanMode && !hasAll && !hasInclude && !hasShellRedirection ? pathspecs : [];
@@ -1440,6 +1468,7 @@ function parseCommitArgs(args, { hasShellRedirection = false } = {}) {
     readOnly: isHelp || isPreview,
     commitAllFlag,
     pathspecs: confirmedPathspecs,
+    ambiguousSelection,
   };
 }
 
@@ -1522,6 +1551,7 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false, 
           targetDir: baseDir,
           commitAllFlag: false,
           pathspecs: [],
+          ambiguousSelection: false,
           precededByMutator: false,
           precededByAllStage: false,
           precededByTrackedStage: false,
@@ -1603,6 +1633,7 @@ export function findCommitInvocations(command, baseDir, { windowsShell = false, 
           targetDir: resolvedTarget,
           commitAllFlag: parsed.commitAllFlag,
           pathspecs: parsed.pathspecs,
+          ambiguousSelection: parsed.ambiguousSelection,
           precededByMutator: sawMutator,
           precededByAllStage: !usesCustomGitEnv && allStagedDirs.has(resolvedTarget),
           precededByTrackedStage: !usesCustomGitEnv && trackedStagedDirs.has(resolvedTarget),
@@ -1681,7 +1712,29 @@ const GH_API_FLAGS_WITH_ARG = new Set([
 function parseGhApiDetails(args) {
   let method = null;
   let hasBodyFlag = false;
+  let hasInputFlag = false;
+  const fieldKeys = [];
+  let allFieldsParsed = true;
   let endpoint = "";
+
+  const recordFieldArg = (raw) => {
+    if (typeof raw !== "string") {
+      allFieldsParsed = false;
+      return;
+    }
+    const eq = raw.indexOf("=");
+    if (eq <= 0) {
+      allFieldsParsed = false;
+      return;
+    }
+    const key = raw.slice(0, eq).replace(/:$/, "").trim();
+    if (!key) {
+      allFieldsParsed = false;
+      return;
+    }
+    fieldKeys.push(key);
+  };
+
   for (let i = 0; i < args.length; i++) {
     const tok = args[i];
     if (tok === "--") {
@@ -1700,25 +1753,35 @@ function parseGhApiDetails(args) {
       method = tok.slice(2).toUpperCase();
       continue;
     }
-    if (
-      tok === "-f" ||
-      tok === "-F" ||
-      tok === "--field" ||
-      tok === "--raw-field" ||
-      tok === "--input"
-    ) {
+    if (tok === "--input") {
       hasBodyFlag = true;
+      hasInputFlag = true;
       i += 1;
       continue;
     }
-    if (
-      tok.startsWith("--field=") ||
-      tok.startsWith("--raw-field=") ||
-      tok.startsWith("--input=") ||
-      (tok.startsWith("-f") && tok.length > 2) ||
-      (tok.startsWith("-F") && tok.length > 2)
-    ) {
+    if (tok.startsWith("--input=")) {
       hasBodyFlag = true;
+      hasInputFlag = true;
+      continue;
+    }
+    if (tok === "-f" || tok === "-F" || tok === "--field" || tok === "--raw-field") {
+      hasBodyFlag = true;
+      recordFieldArg(i + 1 < args.length ? args[++i] : null);
+      continue;
+    }
+    if (tok.startsWith("--field=")) {
+      hasBodyFlag = true;
+      recordFieldArg(tok.slice("--field=".length));
+      continue;
+    }
+    if (tok.startsWith("--raw-field=")) {
+      hasBodyFlag = true;
+      recordFieldArg(tok.slice("--raw-field=".length));
+      continue;
+    }
+    if ((tok.startsWith("-f") || tok.startsWith("-F")) && tok.length > 2) {
+      hasBodyFlag = true;
+      recordFieldArg(tok.slice(2));
       continue;
     }
     if (GH_API_FLAGS_WITH_ARG.has(tok)) {
@@ -1732,7 +1795,7 @@ function parseGhApiDetails(args) {
     .split("?")[0]
     .replace(/^\/+|\/+$/g, "")
     .toLowerCase();
-  return { method, hasBodyFlag, endpoint: cleanEndpoint };
+  return { method, hasBodyFlag, hasInputFlag, fieldKeys, allFieldsParsed, endpoint: cleanEndpoint };
 }
 
 export function findGateChangeLabelAttempt(command, { windowsShell = false, depth = 0 } = {}) {
@@ -1799,13 +1862,26 @@ export function findGateChangeLabelAttempt(command, { windowsShell = false, dept
       const apiArgs = args.slice(1);
       const joined = apiArgs.join(" ");
       if (!joined.toLowerCase().includes("gate-change")) continue;
-      const { method, hasBodyFlag, endpoint } = parseGhApiDetails(apiArgs);
+      const { method, hasBodyFlag, hasInputFlag, fieldKeys, allFieldsParsed, endpoint } =
+        parseGhApiDetails(apiArgs);
       if (method === "GET" || method === "HEAD" || method === "DELETE") continue;
-      if (endpoint.endsWith("/comments") || endpoint.endsWith("/reviews")) continue;
+      if (/(?:^|\/)(?:comments|reviews)(?:\/\d+)?$/.test(endpoint)) continue;
       if (endpoint === "graphql") {
         if (/\bmutation\b/i.test(joined)) {
           return "`gh api` may not attach `gate-change` label";
         }
+        continue;
+      }
+      if (
+        /(?:^|\/)(?:pulls|issues)\/\d+$/.test(endpoint) &&
+        !hasInputFlag &&
+        allFieldsParsed &&
+        fieldKeys.length > 0 &&
+        !fieldKeys.some((k) => {
+          const lk = k.toLowerCase();
+          return lk === "labels" || lk === "labels[]" || lk.startsWith("labels[");
+        })
+      ) {
         continue;
       }
       if (method !== null || hasBodyFlag) {
@@ -1960,35 +2036,57 @@ function gitText(repoRoot, args) {
   return gitBuf(repoRoot, args).toString("utf8");
 }
 
+const repoRootCache = new Map();
+const gitCommonDirCache = new Map();
+
+export function clearRepoResolutionCache() {
+  repoRootCache.clear();
+  gitCommonDirCache.clear();
+}
+
 function tryResolveRepoRoot(targetDir) {
   if (!targetDir) return null;
+  const key = resolve(targetDir);
+  if (repoRootCache.has(key)) return repoRootCache.get(key);
   try {
-    if (!statSync(targetDir).isDirectory()) return null;
+    if (!statSync(key).isDirectory()) return null;
   } catch {
     return null;
   }
   try {
-    const top = gitText(targetDir, ["rev-parse", "--show-toplevel"]).trim();
-    return top ? safeRealpath(top) : null;
+    const top = gitText(key, ["rev-parse", "--show-toplevel"]).trim();
+    const resolved = top ? safeRealpath(top) : null;
+    if (resolved) repoRootCache.set(key, resolved);
+    return resolved;
   } catch {
     return null;
   }
 }
 
 function gitCommonDir(repoRoot) {
+  const key = resolve(repoRoot);
+  if (gitCommonDirCache.has(key)) return gitCommonDirCache.get(key);
   try {
     const out = gitText(repoRoot, [
       "rev-parse",
       "--path-format=absolute",
       "--git-common-dir",
     ]).trim();
-    if (out) return safeRealpath(out);
+    if (out) {
+      const resolved = safeRealpath(out);
+      gitCommonDirCache.set(key, resolved);
+      return resolved;
+    }
   } catch {
     // fall through
   }
   try {
     const out = gitText(repoRoot, ["rev-parse", "--git-common-dir"]).trim();
-    if (out) return safeRealpath(isAbsolute(out) ? out : join(repoRoot, out));
+    if (out) {
+      const resolved = safeRealpath(isAbsolute(out) ? out : join(repoRoot, out));
+      gitCommonDirCache.set(key, resolved);
+      return resolved;
+    }
   } catch {
     return null;
   }
@@ -2133,21 +2231,23 @@ export function resolveBaseSha(repoRoot, explicitBase = null) {
 export function collectChangedPaths(repoRoot, baseSha) {
   const paths = new Set();
   if (baseSha !== "UNBORN") {
-    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", baseSha])) {
+    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", baseSha], {
+      strict: true,
+    })) {
       paths.add(p);
     }
   } else {
-    for (const p of gitNameSet(repoRoot, [
-      "diff",
-      "--cached",
-      "--no-renames",
-      "--name-only",
-      "-z",
-    ])) {
+    for (const p of gitNameSet(
+      repoRoot,
+      ["diff", "--cached", "--no-renames", "--name-only", "-z"],
+      { strict: true },
+    )) {
       paths.add(p);
     }
   }
-  for (const p of gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"])) {
+  for (const p of gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"], {
+    strict: true,
+  })) {
     paths.add(p);
   }
   return [...paths].sort();
@@ -2159,14 +2259,20 @@ export function computeTreeDigests(repoRoot) {
   const headSha = gitHeadSha(repoRoot);
   const paths = new Set();
   if (headSha !== "UNBORN") {
-    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "HEAD"])) {
+    for (const p of gitNameSet(repoRoot, ["diff", "--no-renames", "--name-only", "-z", "HEAD"], {
+      strict: true,
+    })) {
       paths.add(p);
     }
   }
-  for (const p of gitNameSet(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"])) {
+  for (const p of gitNameSet(repoRoot, ["diff", "--cached", "--no-renames", "--name-only", "-z"], {
+    strict: true,
+  })) {
     paths.add(p);
   }
-  for (const p of gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"])) {
+  for (const p of gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"], {
+    strict: true,
+  })) {
     paths.add(p);
   }
 
@@ -2225,7 +2331,121 @@ export function computeTreeFingerprint(repoRoot) {
   return { headSha, treeFingerprint, fp12: treeFingerprint.slice(0, 12), digests };
 }
 
+function readGitBlobsBatch(repoRoot, oids) {
+  const unique = [...new Set(oids)];
+  const blobs = new Map();
+  if (unique.length === 0) return blobs;
+  const output = execFileSync("git", ["cat-file", "--batch", "-Z"], {
+    cwd: repoRoot,
+    env: cleanGitEnv(),
+    input: Buffer.from(unique.join("\0") + "\0"),
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  let offset = 0;
+  for (const key of unique) {
+    const end = output.indexOf(0, offset);
+    if (end < offset) throw new Error(`Truncated Git batch header: ${key}`);
+    const header = output.subarray(offset, end).toString("utf8");
+    offset = end + 1;
+    if (header === `${key} missing`) {
+      blobs.set(key, null);
+      continue;
+    }
+    const match = header.match(/^[a-f0-9]+ blob (\d+)$/);
+    if (!match) throw new Error(`Unexpected Git batch response: ${header}`);
+    const length = Number(match[1]);
+    if (!Number.isSafeInteger(length) || output[offset + length] !== 0) {
+      throw new Error(`Truncated Git batch body: ${key}`);
+    }
+    blobs.set(key, output.subarray(offset, offset + length));
+    offset += length + 1;
+  }
+  return blobs;
+}
+
+/**
+ * Reconstruct the pre-commit working-tree `fp12` for a non-merge commit by
+ * diffing `commitSha` against its parent (or `UNBORN` for a root commit).
+ * Returns `null` for merge commits (>1 parent) or unreadable commits.
+ */
+export function computeCommitFp12(repoRoot, commitSha) {
+  if (!commitSha || typeof commitSha !== "string") return null;
+  let parents;
+  try {
+    const line = gitText(repoRoot, ["rev-list", "--parents", "-n", "1", commitSha]).trim();
+    if (!line) return null;
+    parents = line.split(/\s+/);
+  } catch {
+    return null;
+  }
+  if (parents.length > 2) return null;
+  const parentSha = parents.length === 2 ? parents[1] : "UNBORN";
+
+  let diffBuf;
+  try {
+    const diffArgs =
+      parentSha === "UNBORN"
+        ? ["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "-z", commitSha]
+        : ["diff-tree", "-r", "--no-commit-id", "--no-renames", "-z", parentSha, commitSha];
+    diffBuf = gitBuf(repoRoot, diffArgs);
+  } catch {
+    return null;
+  }
+
+  const parts = diffBuf.toString("utf8").split("\0");
+  const entries = [];
+  const oidsToRead = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i];
+    const rel = parts[i + 1];
+    if (!meta || !rel || isInternalPath(rel)) continue;
+    const m = meta.match(/^:(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)$/);
+    if (!m) continue;
+    const [, , newMode, , newOid, status] = m;
+    entries.push({ rel, newMode, newOid, status });
+    if (
+      !status.startsWith("D") &&
+      (newMode === "120000" || newMode === "100755" || newMode === "100644")
+    ) {
+      oidsToRead.push(newOid);
+    }
+  }
+
+  let blobs;
+  try {
+    blobs = readGitBlobsBatch(repoRoot, oidsToRead);
+  } catch {
+    return null;
+  }
+
+  const digests = {};
+  for (const { rel, newMode, newOid, status } of entries) {
+    if (status.startsWith("D")) {
+      digests[rel] = "DELETED";
+    } else if (newMode === "120000") {
+      const buf = blobs.get(newOid);
+      if (!buf) return null;
+      digests[rel] = `SYMLINK:${buf.toString("utf8")}`;
+    } else if (newMode === "100755" || newMode === "100644") {
+      const buf = blobs.get(newOid);
+      if (!buf) return null;
+      const tag = newMode === "100755" ? "EXEC:" : "FILE:";
+      digests[rel] = tag + createHash("sha256").update(buf).digest("hex");
+    } else {
+      digests[rel] = "DELETED";
+    }
+  }
+  return fingerprintFromDigests(parentSha, digests).slice(0, 12);
+}
+
 function verifyCommitTreeParity(familyRoot, inv, wtDigests) {
+  if (inv.ambiguousSelection) {
+    return {
+      ok: false,
+      reason:
+        "commit uses interactive, patch, or dynamic pathspec flags whose committed tree cannot be statically verified",
+    };
+  }
   const wtKeys = Object.keys(wtDigests).sort();
 
   const fmtPreview = (list) => {
@@ -2467,6 +2687,7 @@ function defaultSessionState(sessionId, client = "unknown") {
     baseline_created_at: "",
     touched_paths: [],
     ran_shell_mutator: false,
+    last_approved_precommit_head: "",
     commit_blocks: 0,
     stop_blocks: 0,
     total_stop_blocks: 0,
@@ -2508,6 +2729,7 @@ function loadSessionFile(filePath, repoRoot = null) {
     baseline_created_at: String(raw.baseline_created_at || ""),
     touched_paths: touched,
     ran_shell_mutator: Boolean(raw.ran_shell_mutator),
+    last_approved_precommit_head: String(raw.last_approved_precommit_head || ""),
     commit_blocks: Number.isInteger(raw.commit_blocks) ? raw.commit_blocks : 0,
     stop_blocks: Number.isInteger(raw.stop_blocks) ? raw.stop_blocks : 0,
     total_stop_blocks: Number.isInteger(raw.total_stop_blocks) ? raw.total_stop_blocks : 0,
@@ -2534,6 +2756,7 @@ function saveSession(repoRoot, session) {
     baseline_created_at: session.baseline_created_at,
     touched_paths: [...new Set(session.touched_paths)].sort(),
     ran_shell_mutator: session.ran_shell_mutator,
+    last_approved_precommit_head: String(session.last_approved_precommit_head || ""),
     commit_blocks: session.commit_blocks,
     stop_blocks: session.stop_blocks,
     total_stop_blocks: session.total_stop_blocks,
@@ -2805,6 +3028,7 @@ function scanJsTestSkips(relPath, source) {
   const lines = source.split(/\r?\n/);
   const findings = [];
   let inBlockComment = false;
+  let inTemplate = false;
   let pendingPrevAllowReason = null;
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -2814,7 +3038,6 @@ function scanJsTestSkips(relPath, source) {
     let lineComment = "";
     let inSingle = false;
     let inDouble = false;
-    let inTemplate = false;
 
     let i = 0;
     while (i < rawLine.length) {
@@ -2899,6 +3122,31 @@ function scanJsTestSkips(relPath, source) {
   return findings;
 }
 
+function normalizedLineOverlapScore(baseSrc, headSrc) {
+  if (typeof baseSrc !== "string" || typeof headSrc !== "string") return 0;
+  if (baseSrc === headSrc) return 1;
+  const normLines = (s) =>
+    s
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  const baseLines = normLines(baseSrc);
+  const headLines = normLines(headSrc);
+  const denom = Math.max(baseLines.length, headLines.length);
+  if (denom === 0) return 1;
+  const counts = new Map();
+  for (const line of baseLines) counts.set(line, (counts.get(line) || 0) + 1);
+  let shared = 0;
+  for (const line of headLines) {
+    const rem = counts.get(line) || 0;
+    if (rem > 0) {
+      shared += 1;
+      counts.set(line, rem - 1);
+    }
+  }
+  return shared / denom;
+}
+
 function collectTestRenames(repoRoot, baseSha, headRef = null) {
   if (baseSha === "UNBORN") return [];
   const diffRange = headRef ? `${baseSha}...${headRef}` : baseSha;
@@ -2909,6 +3157,8 @@ function collectTestRenames(repoRoot, baseSha, headRef = null) {
     return [];
   }
   const renames = [];
+  const deletedTests = [];
+  const addedTests = [];
   const fields = raw.split("\0");
   for (let i = 0; i < fields.length && fields[i]; i += 1) {
     const status = fields[i];
@@ -2917,6 +3167,55 @@ function collectTestRenames(repoRoot, baseSha, headRef = null) {
       const dest = fields[++i];
       if (status.startsWith("R") && source && dest) {
         renames.push({ oldPath: source, newPath: dest });
+      }
+    } else if (headRef === null && source && TEST_FILE_RE.test(source)) {
+      if (status.startsWith("D")) deletedTests.push(source);
+      else if (status.startsWith("A")) addedTests.push(source);
+    }
+  }
+
+  if (headRef === null && deletedTests.length > 0) {
+    const alreadyPairedOld = new Set(renames.map((r) => r.oldPath));
+    const alreadyPairedNew = new Set(renames.map((r) => r.newPath));
+    const untracked = [
+      ...gitNameSet(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]),
+    ];
+    const candidateAdded = [...new Set([...addedTests, ...untracked])].filter(
+      (p) => TEST_FILE_RE.test(p) && !alreadyPairedNew.has(p),
+    );
+    const candidateDeleted = deletedTests.filter((p) => !alreadyPairedOld.has(p));
+
+    if (candidateDeleted.length > 0 && candidateAdded.length > 0) {
+      const baseContents = new Map(
+        candidateDeleted.map((p) => [p, readTextAtRef(repoRoot, p, baseSha)]),
+      );
+      const headContents = new Map(
+        candidateAdded.map((p) => [p, readTextAtRef(repoRoot, p, null)]),
+      );
+      const pairs = [];
+      for (const oldPath of candidateDeleted) {
+        const baseSrc = baseContents.get(oldPath);
+        if (baseSrc === null) continue;
+        for (const newPath of candidateAdded) {
+          const headSrc = headContents.get(newPath);
+          if (headSrc === null) continue;
+          const score = normalizedLineOverlapScore(baseSrc, headSrc);
+          if (score >= 0.5) pairs.push({ oldPath, newPath, score });
+        }
+      }
+      pairs.sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.oldPath.localeCompare(b.oldPath) ||
+          a.newPath.localeCompare(b.newPath),
+      );
+      const usedOld = new Set();
+      const usedNew = new Set();
+      for (const pair of pairs) {
+        if (usedOld.has(pair.oldPath) || usedNew.has(pair.newPath)) continue;
+        usedOld.add(pair.oldPath);
+        usedNew.add(pair.newPath);
+        renames.push({ oldPath: pair.oldPath, newPath: pair.newPath });
       }
     }
   }
@@ -3497,6 +3796,21 @@ export function verifyEvidenceDetailed(repoRoot, { explicitBase = null, snapshot
         reason:
           `.verify/evidence.md E2E must cite at least 2 distinct screenshot proof images (.png/.jpg/.jpeg/.webp, light + dark themes) ` +
           `under .verify/proof/${report.fp12}/ for UI runtime changes`,
+        meta: {},
+      };
+    }
+  }
+  const requiredNonUiLayers = [...touchedLayers].filter((layer) => layer !== "ui");
+  if (requiredNonUiLayers.length > 0) {
+    const missingNonUiMarkers = requiredNonUiLayers.filter(
+      (layer) => !LAYER_MARKER_RE[layer].test(e2eRaw),
+    );
+    if (missingNonUiMarkers.length > 0) {
+      return {
+        ok: false,
+        reason:
+          `.verify/evidence.md E2E must include layer-specific runtime proof markers for touched ` +
+          `layer(s) (${requiredNonUiLayers.join(", ")}) — missing: ${missingNonUiMarkers.join(", ")}`,
         meta: {},
       };
     }
@@ -4117,8 +4431,10 @@ export function evaluateCommitGate(
   if (failures.length === 0) {
     for (const root of new Set(inFamilyRoots)) {
       const sess = loadSession(root, sessionId, client);
-      if (sess.commit_blocks !== 0) {
+      const preCommitHead = gitHeadSha(root);
+      if (sess.commit_blocks !== 0 || sess.last_approved_precommit_head !== preCommitHead) {
         sess.commit_blocks = 0;
+        sess.last_approved_precommit_head = preCommitHead;
         saveSession(root, sess);
       }
     }
@@ -4188,11 +4504,13 @@ function ensureSessionBaseline(targetRoot, session, client) {
 
 function collectCandidateRootsFromSegment(seg, redirTargets, cwd, repoRoot) {
   const roots = new Set();
+  const seenDirs = new Set();
   const tryAdd = (rawPath) => {
     if (!rawPath || typeof rawPath !== "string") return;
     const candidate = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const existing = nearestExistingDir(candidate);
-    if (!existing) return;
+    if (!existing || seenDirs.has(existing)) return;
+    seenDirs.add(existing);
     const fam = sameRepoFamily(existing, repoRoot);
     if (fam) roots.add(fam);
   };
@@ -4355,11 +4673,18 @@ function tagEditToolAttribution(repoRoot, { toolName, toolInput, baseCwd, sessio
   if (rawPaths.length === 0) return;
 
   const byRoot = new Map();
+  const parentFamilyCache = new Map();
   for (const raw of rawPaths) {
     const full = isAbsolute(raw) ? resolve(raw) : resolve(baseCwd, raw);
     const existingParent = nearestExistingDir(dirname(full));
     if (!existingParent) continue;
-    const familyRoot = sameRepoFamily(existingParent, repoRoot);
+    let familyRoot;
+    if (parentFamilyCache.has(existingParent)) {
+      familyRoot = parentFamilyCache.get(existingParent);
+    } else {
+      familyRoot = sameRepoFamily(existingParent, repoRoot);
+      parentFamilyCache.set(existingParent, familyRoot);
+    }
     if (!familyRoot) continue;
     const realParent = safeRealpath(existingParent);
     const relFromParent = relative(existingParent, full);
@@ -4418,6 +4743,7 @@ function handleSessionStart(repoRoot, client) {
       sess.baseline_created_at = utcNowIso();
       sess.touched_paths = [];
       sess.ran_shell_mutator = false;
+      sess.last_approved_precommit_head = "";
       sess.stop_blocks = 0;
       saveSession(targetRoot, sess);
     }
@@ -4519,7 +4845,7 @@ function handlePretool(repoRoot, mode, client) {
     sessionId,
     commandCwd,
     windowsShell,
-    cwdKnown: client !== "codex" || hasRawCwd || hasPayloadCwd,
+    cwdKnown: client !== "codex" || hasRawCwd,
     client,
   });
 
@@ -4600,6 +4926,7 @@ function refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigest
   sess.baseline_created_at = utcNowIso();
   sess.touched_paths = [];
   sess.ran_shell_mutator = false;
+  sess.last_approved_precommit_head = "";
   sess.stop_blocks = 0;
   sess.total_stop_blocks = 0;
   sess.last_stop_signature = "";
@@ -4608,6 +4935,7 @@ function refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigest
 
 function classifyStopFailureSignature(reasons) {
   const first = (reasons[0] || "unknown").toLowerCase();
+  if (first.includes("head advanced")) return "unverified-head-advance";
   if (first.includes("no verification stamp")) return "missing-stamp";
   if (first.includes("stamp is stale")) return "stale-stamp";
   if (first.includes("missing required")) return "invalid-stamp-stages";
@@ -4625,123 +4953,199 @@ function classifyStopFailureSignature(reasons) {
   return first.slice(0, 64);
 }
 
+function isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess) {
+  if (!sess.has_baseline) return true;
+  if (headSha === sess.baseline_head_sha) return true;
+  if (!sess.ran_shell_mutator && sess.touched_paths.length === 0) return true;
+  if (headSha === "UNBORN") return true;
+
+  if (sess.last_approved_precommit_head) {
+    try {
+      const parentLine = gitText(targetRoot, ["rev-list", "--parents", "-n", "1", headSha]).trim();
+      const parts = parentLine ? parentLine.split(/\s+/) : [];
+      if (parts.length === 1 && sess.last_approved_precommit_head === "UNBORN") {
+        return true;
+      }
+      if (parts.slice(1).includes(sess.last_approved_precommit_head)) {
+        return true;
+      }
+    } catch {
+      // fall through to trailer check
+    }
+  }
+
+  try {
+    const msg = gitText(targetRoot, ["log", "-1", "--format=%B", headSha]);
+    const trailers = parseTrailersViaGit(targetRoot, msg, []);
+    if (trailers) {
+      const vbVals = verifiedByValues(trailers);
+      if (vbVals.some((v) => VERIFIED_BY_NONE_RE.test(v))) return true;
+      const expectedFp12 = computeCommitFp12(targetRoot, headSha);
+      if (expectedFp12 && /^[0-9a-f]{12}$/i.test(expectedFp12)) {
+        const suffix = `,fp:${expectedFp12.toLowerCase()}`;
+        if (vbVals.some((v) => v.toLowerCase().endsWith(suffix) && v.length > suffix.length)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // fail closed below
+  }
+  return false;
+}
+
 function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId, payload }) {
   const { headSha, digests: currentDigests } = computeTreeDigests(targetRoot);
   const currentFp = fingerprintFromDigests(headSha, currentDigests);
   const snapshot = { headSha, treeFingerprint: currentFp, fp12: currentFp.slice(0, 12) };
   const sess = loadSession(targetRoot, sessionId, client);
 
-  // Clean working tree (e.g. right after `git commit` advanced HEAD):
-  // refresh baseline atomically and allow stop immediately.
-  if (Object.keys(currentDigests).length === 0) {
-    refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-    return { blocked: false, reason: "" };
-  }
-
-  const others = loadActiveOtherSessions(targetRoot, sessionId);
-  const accountableOthers = others.filter((o) => otherCanAccountForDelta(sess, o));
-
-  const otherTouched = new Set();
-  for (const other of accountableOthers) {
-    for (const p of other.touched_paths) otherTouched.add(p);
-  }
-  for (const p of sess.touched_paths) otherTouched.delete(p);
-  const anyOtherShellMutator = accountableOthers.some((o) => o.ran_shell_mutator);
-
-  const isReadonlyVerifiedClient =
-    sess.touched_paths.length === 0 &&
-    !sess.ran_shell_mutator &&
-    VERIFIED_EDIT_HOOK_CLIENTS.has(client);
-
+  const contKey = client === "antigravity" ? "continuationActive" : "stop_hook_active";
   let effectiveDelta;
-  if (isReadonlyVerifiedClient) {
-    effectiveDelta = new Set();
-  } else if (sess.has_baseline) {
-    // Compare only currently dirty/deleted files against baseline_digests so
-    // reverting a pre-existing dirty file back to HEAD is NOT treated as an unverified edit.
-    const rawDelta = new Set();
-    for (const p of Object.keys(currentDigests)) {
-      if (currentDigests[p] !== sess.baseline_digests[p]) rawDelta.add(p);
+  let reasons = [];
+
+  if (Object.keys(currentDigests).length === 0) {
+    // Clean working tree: allow immediately ONLY when HEAD did not advance unexpectedly,
+    // session made no mutations, or HEAD is an approved / Verified-by-bound commit.
+    if (isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess)) {
+      refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
+      return { blocked: false, reason: "" };
     }
-    const rem = new Set([...rawDelta].filter((p) => !otherTouched.has(p)));
-    if (
-      rem.size > 0 &&
+    if (payload[contKey] === false) {
+      sess.stop_blocks = 0;
+      sess.total_stop_blocks = 0;
+      sess.last_stop_signature = "";
+    }
+    const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
+    if (blockedRes.ok) {
+      const post = computeTreeDigests(targetRoot);
+      const postFp = fingerprintFromDigests(post.headSha, post.digests);
+      if (post.headSha === headSha && postFp === currentFp) {
+        sess.stop_blocks = 0;
+        saveSession(targetRoot, sess);
+        appendGateLog(targetRoot, {
+          timestamp: utcNowIso(),
+          event: "stop-blocked-escalation",
+          mode: effectiveMode,
+          session_id: sessionId,
+          client,
+        });
+        return { blocked: false, reason: "" };
+      }
+    }
+    const baseShort = sess.baseline_head_sha ? sess.baseline_head_sha.slice(0, 12) : "UNBORN";
+    const headShort = headSha.slice(0, 12);
+    effectiveDelta = new Set([`HEAD:${headShort}`]);
+    reasons = [
+      `HEAD advanced from ${baseShort} to ${headShort} with an unverified commit ` +
+        "(missing approved pre-commit verification or matching Verified-by fp trailer)",
+    ];
+  } else {
+    const others = loadActiveOtherSessions(targetRoot, sessionId);
+    const accountableOthers = others.filter((o) => otherCanAccountForDelta(sess, o));
+
+    const otherTouched = new Set();
+    for (const other of accountableOthers) {
+      for (const p of other.touched_paths) otherTouched.add(p);
+    }
+    for (const p of sess.touched_paths) otherTouched.delete(p);
+    const anyOtherShellMutator = accountableOthers.some((o) => o.ran_shell_mutator);
+
+    const isReadonlyVerifiedClient =
       sess.touched_paths.length === 0 &&
       !sess.ran_shell_mutator &&
-      anyOtherShellMutator
-    ) {
+      VERIFIED_EDIT_HOOK_CLIENTS.has(client);
+
+    if (sess.has_baseline) {
+      // Compare only currently dirty/deleted files against baseline_digests so
+      // reverting a pre-existing dirty file back to HEAD is NOT treated as an unverified edit.
+      // Even for claude/antigravity, unhooked MCP tools can edit files without firing
+      // Edit/Write PreToolUse, so always diff against baseline_digests when present.
+      const rawDelta = new Set();
+      for (const p of Object.keys(currentDigests)) {
+        if (currentDigests[p] !== sess.baseline_digests[p]) rawDelta.add(p);
+      }
+      const rem = new Set([...rawDelta].filter((p) => !otherTouched.has(p)));
+      if (
+        rem.size > 0 &&
+        sess.touched_paths.length === 0 &&
+        !sess.ran_shell_mutator &&
+        anyOtherShellMutator
+      ) {
+        effectiveDelta = new Set();
+      } else {
+        effectiveDelta = rem;
+      }
+    } else if (isReadonlyVerifiedClient) {
       effectiveDelta = new Set();
+    } else if (sess.ran_shell_mutator || !VERIFIED_EDIT_HOOK_CLIENTS.has(client)) {
+      effectiveDelta = new Set(Object.keys(currentDigests).filter((p) => !otherTouched.has(p)));
     } else {
-      effectiveDelta = rem;
+      effectiveDelta = new Set(sess.touched_paths.filter((p) => Object.hasOwn(currentDigests, p)));
     }
-  } else if (sess.ran_shell_mutator || !VERIFIED_EDIT_HOOK_CLIENTS.has(client)) {
-    effectiveDelta = new Set(Object.keys(currentDigests).filter((p) => !otherTouched.has(p)));
-  } else {
-    effectiveDelta = new Set(sess.touched_paths.filter((p) => Object.hasOwn(currentDigests, p)));
-  }
 
-  if (effectiveDelta.size === 0) {
-    refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-    return { blocked: false, reason: "" };
-  }
-
-  // New user turn resets stop_blocks counters.
-  const contKey = client === "antigravity" ? "continuationActive" : "stop_hook_active";
-  if (payload[contKey] === false) {
-    sess.stop_blocks = 0;
-    sess.total_stop_blocks = 0;
-    sess.last_stop_signature = "";
-  }
-
-  let stampRes = verifyStamp(targetRoot, { snapshot });
-  const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
-  if (stampRes.ok && evRes.ok) {
-    const post = computeTreeDigests(targetRoot);
-    const postFp = fingerprintFromDigests(post.headSha, post.digests);
-    if (post.headSha === headSha && postFp === currentFp) {
+    if (effectiveDelta.size === 0) {
       refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
-      appendGateLog(targetRoot, {
-        timestamp: utcNowIso(),
-        event: "stop-pass",
-        mode: effectiveMode,
-        session_id: sessionId,
-        client,
-      });
       return { blocked: false, reason: "" };
     }
-    stampRes = {
-      ok: false,
-      reason: "working tree changed during Stop verification; re-run dikw-web-verify",
-      stamp: null,
-    };
-  }
 
-  const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
-  if (blockedRes.ok) {
-    const post = computeTreeDigests(targetRoot);
-    const postFp = fingerprintFromDigests(post.headSha, post.digests);
-    if (post.headSha === headSha && postFp === currentFp) {
+    // New user turn resets stop_blocks counters.
+    if (payload[contKey] === false) {
       sess.stop_blocks = 0;
-      saveSession(targetRoot, sess);
-      appendGateLog(targetRoot, {
-        timestamp: utcNowIso(),
-        event: "stop-blocked-escalation",
-        mode: effectiveMode,
-        session_id: sessionId,
-        client,
-      });
-      return { blocked: false, reason: "" };
+      sess.total_stop_blocks = 0;
+      sess.last_stop_signature = "";
     }
-    stampRes = {
-      ok: false,
-      reason: "working tree changed during Stop escalation check",
-      stamp: null,
-    };
+
+    let stampRes = verifyStamp(targetRoot, { snapshot });
+    const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
+    if (stampRes.ok && evRes.ok) {
+      const post = computeTreeDigests(targetRoot);
+      const postFp = fingerprintFromDigests(post.headSha, post.digests);
+      if (post.headSha === headSha && postFp === currentFp) {
+        refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
+        appendGateLog(targetRoot, {
+          timestamp: utcNowIso(),
+          event: "stop-pass",
+          mode: effectiveMode,
+          session_id: sessionId,
+          client,
+        });
+        return { blocked: false, reason: "" };
+      }
+      stampRes = {
+        ok: false,
+        reason: "working tree changed during Stop verification; re-run dikw-web-verify",
+        stamp: null,
+      };
+    }
+
+    const blockedRes = verifyStopBlocked(targetRoot, { snapshot });
+    if (blockedRes.ok) {
+      const post = computeTreeDigests(targetRoot);
+      const postFp = fingerprintFromDigests(post.headSha, post.digests);
+      if (post.headSha === headSha && postFp === currentFp) {
+        sess.stop_blocks = 0;
+        saveSession(targetRoot, sess);
+        appendGateLog(targetRoot, {
+          timestamp: utcNowIso(),
+          event: "stop-blocked-escalation",
+          mode: effectiveMode,
+          session_id: sessionId,
+          client,
+        });
+        return { blocked: false, reason: "" };
+      }
+      stampRes = {
+        ok: false,
+        reason: "working tree changed during Stop escalation check",
+        stamp: null,
+      };
+    }
+
+    if (!stampRes.ok) reasons.push(stampRes.reason);
+    if (!evRes.ok && evRes.reason !== stampRes.reason) reasons.push(evRes.reason);
   }
 
-  const reasons = [];
-  if (!stampRes.ok) reasons.push(stampRes.reason);
-  if (!evRes.ok && evRes.reason !== stampRes.reason) reasons.push(evRes.reason);
   const deltaSorted = [...effectiveDelta].sort();
   let deltaPreview = deltaSorted.slice(0, 5).join(", ");
   if (deltaSorted.length > 5) deltaPreview += ` (+${deltaSorted.length - 5} more)`;
@@ -4782,13 +5186,17 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
       fingerprint: currentFp,
       reasons,
     });
+    const allSaved = savedNh && savedEv;
+    const failedArtifacts = [];
+    if (!savedNh) failedArtifacts.push(".verify/NEEDS-HUMAN.md");
+    if (!savedEv) failedArtifacts.push(".verify/evidence.md (VERDICT: BLOCKED)");
     sess.stop_blocks = 0;
     sess.total_stop_blocks = 0;
     sess.last_stop_signature = "";
     saveSession(targetRoot, sess);
     appendGateLog(targetRoot, {
       timestamp: utcNowIso(),
-      event: savedNh ? "stop-circuit-breaker" : "stop-circuit-breaker-write-failed",
+      event: allSaved ? "stop-circuit-breaker" : "stop-circuit-breaker-write-failed",
       mode: effectiveMode,
       session_id: sessionId,
       client,
@@ -4797,9 +5205,9 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
       blocked_evidence_saved: savedEv,
     });
     process.stderr.write(
-      savedNh
+      allSaved
         ? `[verify-stop:enforce] circuit breaker tripped (${failureSignature}); wrote .verify/NEEDS-HUMAN.md and VERDICT: BLOCKED in .verify/evidence.md and allowing stop.\n`
-        : `[verify-stop:enforce] circuit breaker tripped (${failureSignature}); FAILED to save .verify/NEEDS-HUMAN.md (allowing stop fail-open).\n`,
+        : `[verify-stop:enforce] circuit breaker tripped (${failureSignature}); FAILED to save ${failedArtifacts.join(" and ")} (allowing stop fail-open).\n`,
     );
     return { blocked: false, reason: "" };
   }

@@ -94,12 +94,16 @@ describe("buildStages", () => {
       "check:bundle",
       "check:gate",
     ]);
+    expect(stagesNoFlag.find((s) => s.name === "verify")?.env).toEqual({
+      PLAYWRIGHT_LIVE: "",
+      LIVE_WEB_TOOLS: "",
+    });
     expect(stagesNoFlag.find((s) => s.name === "check:gate")?.env).toEqual({
       GATE_CHECK_WORKTREE: "true",
       GATE_HAS_OVERRIDE: "false",
       GATE_BASE_REF: "abc123",
     });
-    for (const s of stagesNoFlag.filter((st) => st.name !== "check:gate")) {
+    for (const s of stagesNoFlag.filter((st) => st.name !== "check:gate" && st.name !== "verify")) {
       expect(s.env).toEqual({});
     }
 
@@ -109,12 +113,16 @@ describe("buildStages", () => {
       baseSha: "abc123",
       platform: "darwin",
     });
+    expect(stagesAllow.find((s) => s.name === "verify")?.env).toEqual({
+      PLAYWRIGHT_LIVE: "",
+      LIVE_WEB_TOOLS: "",
+    });
     expect(stagesAllow.find((s) => s.name === "check:gate")?.env).toEqual({
       GATE_CHECK_WORKTREE: "true",
       GATE_BASE_REF: "abc123",
       GATE_HAS_OVERRIDE: "true",
     });
-    for (const s of stagesAllow.filter((st) => st.name !== "check:gate")) {
+    for (const s of stagesAllow.filter((st) => st.name !== "check:gate" && st.name !== "verify")) {
       expect(s.env).toEqual({});
     }
   });
@@ -194,7 +202,10 @@ describe("runVerifyCheck", () => {
       });
       expect(resForced.ok).toBe(true);
       expect(resForced.tier).toBe("full");
-      expect(envs.get("verify")).toEqual({});
+      expect(envs.get("verify")).toEqual({
+        PLAYWRIGHT_LIVE: "",
+        LIVE_WEB_TOOLS: "",
+      });
       expect(envs.get("check:gate")).toMatchObject({
         GATE_CHECK_WORKTREE: "true",
         GATE_HAS_OVERRIDE: "true",

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { RUNTIME_CORE_PATTERNS, RUNTIME_UI_PATTERNS } from "./verify-hook.mjs";
 
 const source = fileURLToPath(new URL("../", import.meta.url));
 const gitRepositoryVariables = new Set([
@@ -26,10 +27,15 @@ const gitRepositoryVariables = new Set([
   "GIT_COMMON_DIR",
   "GIT_PREFIX",
 ]);
+const hookWorkspaceVariables = new Set(["CLAUDE_PROJECT_DIR", "CODEX_PROJECT_DIR"]);
 function createWorktree(temp) {
   const repo = join(temp, "work tree");
   const childEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => !gitRepositoryVariables.has(name.toUpperCase())),
+    Object.entries(process.env).filter(
+      ([name]) =>
+        !gitRepositoryVariables.has(name.toUpperCase()) &&
+        !hookWorkspaceVariables.has(name.toUpperCase()),
+    ),
   );
   function exec(command, args = []) {
     return execFileSync(command, args, { cwd: repo, env: childEnv });
@@ -333,9 +339,19 @@ describe("in a fresh worktree", () => {
     expect(upgradedClaude.hooks).toEqual(claude.hooks);
     expect(JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"))).toEqual(codex);
     expect(JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"))).toEqual(agy);
+
+    // Unrelated custom git alias hooks must NOT be treated as managed legacy aliases.
+    const customCodex = structuredClone(codex);
+    customCodex.hooks.SessionStart[0].hooks[0].command = 'git -c "alias.custom=!echo hi" custom';
+    const customRaw = JSON.stringify(customCodex);
+    writeFileSync(join(repo, ".codex/hooks.json"), customRaw);
+    const customSync = run(["sync"]);
+    expect(customSync.status).toBe(1);
+    expect(customSync.stdout).toContain("unregistered command");
+    expect(readFileSync(join(repo, ".codex/hooks.json"), "utf8")).toBe(customRaw);
   });
 
-  it("executes generated hook commands across all three clients from a foreign sibling git repo", () => {
+  it("anchors generated hook commands only to trusted roots and ignores untrusted siblings", () => {
     for (const script of ["scripts/verify-hook.mjs", "scripts/check-gate-integrity.mjs"]) {
       cpSync(join(source, script), join(repo, script));
     }
@@ -361,29 +377,51 @@ describe("in a fresh worktree", () => {
     const codex = JSON.parse(readFileSync(join(repo, ".codex/hooks.json"), "utf8"));
     const agy = JSON.parse(readFileSync(join(repo, ".agents/hooks.json"), "utf8"));
 
-    const runShellHook = (cmd, input, extraEnv = {}) =>
+    const runShellHook = (cmd, input, extraEnv = {}, cwd = foreignRepo) =>
       spawnSync(cmd, {
-        cwd: foreignRepo,
+        cwd,
         env: { ...childEnv, ...extraEnv },
         encoding: "utf8",
         input: JSON.stringify(input),
         shell: true,
       });
 
-    // SessionStart across all 3 clients resolves sibling dikw-web worktree cleanly
-    const clSS = runShellHook(claude.hooks.SessionStart[0].hooks[0].command, {
-      session_id: "s-cl",
+    // Negative check: when cwd is an unrelated sibling repo with NO trusted root env/workspacePaths,
+    // the hook MUST NOT scan or execute the sibling worktree.
+    const ghCmd = "gh pr edit 1 --add-label gate-change";
+    const untrustedSS = runShellHook(claude.hooks.SessionStart[0].hooks[0].command, {
+      session_id: "s-untrusted",
       cwd: foreignRepo,
     });
+    expect(untrustedSS.status).toBe(0);
+    expect(untrustedSS.stdout).toBe("");
+    const untrustedPre = runShellHook(codex.hooks.PreToolUse[0].hooks[0].command, {
+      session_id: "s-untrusted",
+      cwd: foreignRepo,
+      tool_name: "Bash",
+      tool_input: { command: ghCmd },
+    });
+    expect(untrustedPre.status).toBe(0);
+    expect(untrustedPre.stdout).toBe("");
+    expect(existsSync(join(repo, ".verify/sessions"))).toBe(false);
+
+    // Positive check: trusted roots (CLAUDE_PROJECT_DIR, CODEX_PROJECT_DIR, workspacePaths) resolve cleanly
+    // and initialize session baselines under `repo/.verify/sessions/`.
+    const clSS = runShellHook(
+      claude.hooks.SessionStart[0].hooks[0].command,
+      { session_id: "s-cl", cwd: foreignRepo },
+      { CLAUDE_PROJECT_DIR: repo },
+    );
     expect(clSS.status, clSS.stderr).toBe(0);
     expect(JSON.parse(clSS.stdout).hookSpecificOutput.additionalContext).toContain(
       "harness-doctor: OK",
     );
 
-    const cxSS = runShellHook(codex.hooks.SessionStart[0].hooks[0].command, {
-      session_id: "s-cx",
-      cwd: foreignRepo,
-    });
+    const cxSS = runShellHook(
+      codex.hooks.SessionStart[0].hooks[0].command,
+      { session_id: "s-cx", cwd: foreignRepo },
+      { CODEX_PROJECT_DIR: repo },
+    );
     expect(cxSS.status, cxSS.stderr).toBe(0);
     expect(JSON.parse(cxSS.stdout).hookSpecificOutput.additionalContext).toContain(
       "harness-doctor: OK",
@@ -399,23 +437,36 @@ describe("in a fresh worktree", () => {
       "harness-doctor: OK",
     );
 
-    // PreToolUse across all 3 clients denies gh gate-change from foreign cwd
-    const ghCmd = "gh pr edit 1 --add-label gate-change";
-    const clPre = runShellHook(claude.hooks.PreToolUse[0].hooks[0].command, {
-      session_id: "s-cl",
-      cwd: foreignRepo,
-      tool_name: "Bash",
-      tool_input: { command: ghCmd },
-    });
+    const sessionsDir = join(repo, ".verify/sessions");
+    expect(existsSync(sessionsDir)).toBe(true);
+    expect(
+      readdirSync(sessionsDir).filter((f) => f.endsWith(".json")).length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // PreToolUse across all 3 clients denies gh gate-change when anchored to trusted root
+    const clPre = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      {
+        session_id: "s-cl",
+        cwd: foreignRepo,
+        tool_name: "Bash",
+        tool_input: { command: ghCmd },
+      },
+      { CLAUDE_PROJECT_DIR: repo },
+    );
     expect(clPre.status).toBe(2);
     expect(clPre.stderr).toContain("gate-change");
 
-    const cxPre = runShellHook(codex.hooks.PreToolUse[0].hooks[0].command, {
-      session_id: "s-cx",
-      cwd: foreignRepo,
-      tool_name: "Bash",
-      tool_input: { command: ghCmd },
-    });
+    const cxPre = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      {
+        session_id: "s-cx",
+        cwd: foreignRepo,
+        tool_name: "Bash",
+        tool_input: { command: ghCmd },
+      },
+      { CODEX_PROJECT_DIR: repo },
+    );
     expect(cxPre.status).toBe(0);
     expect(JSON.parse(cxPre.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
 
@@ -429,16 +480,18 @@ describe("in a fresh worktree", () => {
     expect(JSON.parse(agyPre.stdout).decision).toBe("deny");
 
     // Stop across all 3 clients runs against dikw-web worktree cleanly and exits 0
-    const clStop = runShellHook(claude.hooks.Stop[0].hooks[0].command, {
-      session_id: "s-cl",
-      cwd: foreignRepo,
-    });
+    const clStop = runShellHook(
+      claude.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-cl", cwd: foreignRepo },
+      { CLAUDE_PROJECT_DIR: repo },
+    );
     expect(clStop.status).toBe(0);
 
-    const cxStop = runShellHook(codex.hooks.Stop[0].hooks[0].command, {
-      session_id: "s-cx",
-      cwd: foreignRepo,
-    });
+    const cxStop = runShellHook(
+      codex.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-cx", cwd: foreignRepo },
+      { CODEX_PROJECT_DIR: repo },
+    );
     expect(cxStop.status).toBe(0);
 
     const agyStop = runShellHook(agy["verify-before-stop"].Stop[0].command, {
@@ -448,6 +501,15 @@ describe("in a fresh worktree", () => {
     });
     expect(agyStop.status).toBe(0);
     expect(JSON.parse(agyStop.stdout).decision).toBe("allow");
+  });
+
+  it("keeps .harness/verify/checks.json UI and Core patterns in 1:1 parity with verify-hook.mjs", () => {
+    const checksConfig = JSON.parse(
+      readFileSync(join(source, ".harness/verify/checks.json"), "utf8"),
+    );
+    const byId = new Map(checksConfig.checks.map((entry) => [entry.id, entry]));
+    expect(byId.get("ui-reader-and-routes")?.when).toEqual(RUNTIME_UI_PATTERNS);
+    expect(byId.get("core-contract-sync")?.when).toEqual(RUNTIME_CORE_PATTERNS);
   });
 
   it("validates .harness/verify/checks.json schema and glob patterns", () => {

@@ -20,6 +20,7 @@
 // runs when invoked as a CLI.
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join, posix } from "node:path";
@@ -165,6 +166,7 @@ export function scanSkipMarkersDetailed(src) {
   if (!src) return { onlyCount: 0, unannotatedSkipCount: 0, annotatedSkipCount: 0 };
   const lines = String(src).split(/\r?\n/);
   let inBlockComment = false;
+  let inTemplate = false;
   let pendingPrevAllowReason = null;
   let onlyCount = 0;
   let unannotatedSkipCount = 0;
@@ -175,7 +177,6 @@ export function scanSkipMarkersDetailed(src) {
     let lineComment = "";
     let inSingle = false;
     let inDouble = false;
-    let inTemplate = false;
 
     for (let i = 0; i < rawLine.length; i += 1) {
       const ch = rawLine[i];
@@ -347,9 +348,154 @@ export function parseVerifyChecksConfig(src) {
   }
 }
 
-const VERIFIED_BY_FP_RE = /^\S.*,fp:[0-9a-f]{12}$/i;
+const VERIFIED_BY_FP_RE = /^\S.*,fp:([0-9a-f]{12})$/i;
 const VERIFIED_BY_NONE_RE = /^none\s*-\s*\S.*$/i;
 const CORE_BUMP_BRANCH_RE = /^chore\/bump-dikw-core-\d+\.\d+\.\d+$/;
+const NON_OVERRIDABLE_CODES = new Set([
+  "missing-verified-by-trailer",
+  "stale-or-forged-verified-by-trailer",
+]);
+
+function isInternalVerifyPath(rel) {
+  const norm = String(rel || "")
+    .replaceAll("\\", "/")
+    .replace(/^\.\/+/, "");
+  if (norm === ".verify" || norm.startsWith(".verify/")) return true;
+  if (norm === ".loop-log.jsonl") return true;
+  if (norm === ".claude/delivery" || norm.startsWith(".claude/delivery/")) return true;
+  if (norm.startsWith(".claude/.verify-")) return true;
+  return norm === ".claude/verify-gate-observe.jsonl";
+}
+
+function fingerprintFromDigests(headSha, digests) {
+  const hash = createHash("sha256");
+  hash.update(headSha, "utf8");
+  hash.update("\n");
+  for (const rel of Object.keys(digests).sort()) {
+    hash.update(rel, "utf8");
+    hash.update("\0");
+    hash.update(digests[rel], "utf8");
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function readGitBlobsBatch(cwd, oids) {
+  const unique = [...new Set(oids)];
+  const blobs = new Map();
+  if (unique.length === 0) return blobs;
+  const output = execFileSync("git", ["cat-file", "--batch", "-Z"], {
+    cwd,
+    input: Buffer.from(unique.join("\0") + "\0"),
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  let offset = 0;
+  for (const key of unique) {
+    const end = output.indexOf(0, offset);
+    if (end < offset) throw new Error("Truncated Git batch header: " + key);
+    const header = output.subarray(offset, end).toString("utf8");
+    offset = end + 1;
+    if (header === key + " missing") {
+      blobs.set(key, null);
+      continue;
+    }
+    const match = header.match(/^[a-f0-9]+ blob (\d+)$/);
+    if (!match) throw new Error("Unexpected Git batch response: " + header);
+    const length = Number(match[1]);
+    if (!Number.isSafeInteger(length) || output[offset + length] !== 0) {
+      throw new Error("Truncated Git batch body: " + key);
+    }
+    blobs.set(key, output.subarray(offset, offset + length));
+    offset += length + 1;
+  }
+  return blobs;
+}
+
+/**
+ * Reconstruct the pre-commit working-tree `fp12` for a non-merge commit by
+ * diffing `commitSha` against its parent (or `UNBORN` for a root commit).
+ * Returns `null` for merge commits (>1 parent) or unreadable commits.
+ * Kept self-contained (zero relative imports) because CI extracts and runs
+ * `scripts/check-gate-integrity.mjs` standalone from `$RUNNER_TEMP`.
+ */
+export function computeCommitFp12(repoRoot, commitSha) {
+  if (!commitSha || typeof commitSha !== "string") return null;
+  const cwd = repoRoot || process.cwd();
+  const gitRaw = (args, opts = {}) =>
+    execFileSync("git", args, {
+      cwd,
+      maxBuffer: 64 * 1024 * 1024,
+      ...opts,
+    });
+  let parents;
+  try {
+    const line = gitRaw(["rev-list", "--parents", "-n", "1", commitSha], {
+      encoding: "utf8",
+    }).trim();
+    if (!line) return null;
+    parents = line.split(/\s+/);
+  } catch {
+    return null;
+  }
+  if (parents.length > 2) return null;
+  const parentSha = parents.length === 2 ? parents[1] : "UNBORN";
+
+  let diffBuf;
+  try {
+    const diffArgs =
+      parentSha === "UNBORN"
+        ? ["diff-tree", "-r", "--root", "--no-commit-id", "--no-renames", "-z", commitSha]
+        : ["diff-tree", "-r", "--no-commit-id", "--no-renames", "-z", parentSha, commitSha];
+    diffBuf = gitRaw(diffArgs);
+  } catch {
+    return null;
+  }
+
+  const parts = diffBuf.toString("utf8").split("\0");
+  const entries = [];
+  const oidsToRead = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i];
+    const rel = parts[i + 1];
+    if (!meta || !rel || isInternalVerifyPath(rel)) continue;
+    const m = meta.match(/^:(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)$/);
+    if (!m) continue;
+    const [, , newMode, , newOid, status] = m;
+    entries.push({ rel, newMode, newOid, status });
+    if (
+      !status.startsWith("D") &&
+      (newMode === "120000" || newMode === "100755" || newMode === "100644")
+    ) {
+      oidsToRead.push(newOid);
+    }
+  }
+
+  let blobs;
+  try {
+    blobs = readGitBlobsBatch(cwd, oidsToRead);
+  } catch {
+    return null;
+  }
+
+  const digests = {};
+  for (const { rel, newMode, newOid, status } of entries) {
+    if (status.startsWith("D")) {
+      digests[rel] = "DELETED";
+    } else if (newMode === "120000") {
+      const buf = blobs.get(newOid);
+      if (!buf) return null;
+      digests[rel] = `SYMLINK:${buf.toString("utf8")}`;
+    } else if (newMode === "100755" || newMode === "100644") {
+      const buf = blobs.get(newOid);
+      if (!buf) return null;
+      const tag = newMode === "100755" ? "EXEC:" : "FILE:";
+      digests[rel] = tag + createHash("sha256").update(buf).digest("hex");
+    } else {
+      digests[rel] = "DELETED";
+    }
+  }
+  return fingerprintFromDigests(parentSha, digests).slice(0, 12);
+}
 
 /** Parse git trailers from a commit message using `git interpret-trailers --parse`. */
 export function parseCommitTrailers(message) {
@@ -436,16 +582,31 @@ export function evaluateCommitTrailers(input) {
       .map((t) => String(t.value || "").trim())
       .filter(Boolean);
 
-    const hasValidTrailer = vbValues.some(
-      (v) => VERIFIED_BY_FP_RE.test(v) || VERIFIED_BY_NONE_RE.test(v),
-    );
+    const hasNoneTrailer = vbValues.some((v) => VERIFIED_BY_NONE_RE.test(v));
+    const fpMatches = vbValues.map((v) => VERIFIED_BY_FP_RE.exec(v)).filter(Boolean);
+    const hasValidTrailer = hasNoneTrailer || fpMatches.length > 0;
+    const subject = message.split(/\r?\n/, 1)[0] || "(empty)";
     if (!hasValidTrailer) {
-      const subject = message.split(/\r?\n/, 1)[0] || "(empty)";
       violations.push({
         code: "missing-verified-by-trailer",
         file: sha.slice(0, 12) || "commit",
         detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) missing valid \`Verified-by: ...,fp:<12hex>\` or \`Verified-by: none - <reason>\` trailer`,
       });
+    } else if (
+      !hasNoneTrailer &&
+      typeof commit.expectedFp12 === "string" &&
+      /^[0-9a-f]{12}$/i.test(commit.expectedFp12)
+    ) {
+      const expectedLower = commit.expectedFp12.toLowerCase();
+      const fpMatched = fpMatches.some((m) => m[1].toLowerCase() === expectedLower);
+      if (!fpMatched) {
+        const cited = fpMatches.map((m) => m[1]).join(", ");
+        violations.push({
+          code: "stale-or-forged-verified-by-trailer",
+          file: sha.slice(0, 12) || "commit",
+          detail: `commit ${sha.slice(0, 12)} (${JSON.stringify(subject)}) \`Verified-by\` fingerprint (${cited}) does not match reconstructed commit tree fp:${commit.expectedFp12}`,
+        });
+      }
     }
   }
 
@@ -643,7 +804,8 @@ export function evaluateGate(input) {
     const baseScan = scanSkipMarkersDetailed(t.base);
     if (
       headScan.onlyCount > baseScan.onlyCount ||
-      headScan.unannotatedSkipCount > baseScan.unannotatedSkipCount
+      headScan.unannotatedSkipCount > baseScan.unannotatedSkipCount ||
+      headScan.annotatedSkipCount > baseScan.annotatedSkipCount
     ) {
       violations.push({
         code: "test-skip-added",
@@ -709,8 +871,8 @@ export function evaluateGate(input) {
     violations.push(...trailerResult.violations);
   }
 
-  const nonOverridable = violations.filter((v) => v.code === "missing-verified-by-trailer");
-  const overridable = violations.filter((v) => v.code !== "missing-verified-by-trailer");
+  const nonOverridable = violations.filter((v) => NON_OVERRIDABLE_CODES.has(v.code));
+  const overridable = violations.filter((v) => !NON_OVERRIDABLE_CODES.has(v.code));
   const overridden = overridable.length > 0 && !!input.hasOverrideLabel;
   return {
     ok: nonOverridable.length === 0 && (overridable.length === 0 || overridden),
@@ -1121,6 +1283,106 @@ function resolveTrailerTip(baseRef) {
   return "HEAD";
 }
 
+function normalizedLineOverlapScore(baseSrc, headSrc) {
+  if (typeof baseSrc !== "string" || typeof headSrc !== "string") return 0;
+  if (baseSrc === headSrc) return 1;
+  const normLines = (s) =>
+    s
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  const baseLines = normLines(baseSrc);
+  const headLines = normLines(headSrc);
+  const denom = Math.max(baseLines.length, headLines.length);
+  if (denom === 0) return 1;
+  const counts = new Map();
+  for (const line of baseLines) counts.set(line, (counts.get(line) || 0) + 1);
+  let shared = 0;
+  for (const line of headLines) {
+    const rem = counts.get(line) || 0;
+    if (rem > 0) {
+      shared += 1;
+      counts.set(line, rem - 1);
+    }
+  }
+  return shared / denom;
+}
+
+/**
+ * Pair unstaged test deletions (`D`) with untracked/added test files (`A`)
+ * using exact content match or >=50% normalized line overlap (greedy 1-to-1).
+ */
+export function pairUnstagedTestMoves(changes, readBase, readHead) {
+  const deletedIdx = [];
+  const addedIdx = [];
+  for (let i = 0; i < changes.length; i += 1) {
+    const c = changes[i];
+    if (c.renamed || !TEST_FILE_RE.test(c.path)) continue;
+    if (c.status.startsWith("D")) deletedIdx.push(i);
+    else if (c.status === "A") addedIdx.push(i);
+  }
+  if (deletedIdx.length === 0 || addedIdx.length === 0) return changes;
+
+  const baseContents = new Map();
+  for (const di of deletedIdx) {
+    baseContents.set(di, readBase(changes[di].path));
+  }
+  const headContents = new Map();
+  for (const ai of addedIdx) {
+    headContents.set(ai, readHead(changes[ai].path));
+  }
+
+  const candidates = [];
+  for (const di of deletedIdx) {
+    const baseSrc = baseContents.get(di);
+    if (baseSrc === null || baseSrc === undefined) continue;
+    for (const ai of addedIdx) {
+      const headSrc = headContents.get(ai);
+      if (headSrc === null || headSrc === undefined) continue;
+      const score = normalizedLineOverlapScore(baseSrc, headSrc);
+      if (score >= 0.5) {
+        candidates.push({
+          di,
+          ai,
+          score,
+          oldPath: changes[di].path,
+          newPath: changes[ai].path,
+        });
+      }
+    }
+  }
+  if (candidates.length === 0) return changes;
+
+  candidates.sort(
+    (a, b) =>
+      b.score - a.score || a.oldPath.localeCompare(b.oldPath) || a.newPath.localeCompare(b.newPath),
+  );
+
+  const matchedDel = new Set();
+  const matchedAdd = new Set();
+  const pairedRenames = [];
+  for (const cand of candidates) {
+    if (matchedDel.has(cand.di) || matchedAdd.has(cand.ai)) continue;
+    matchedDel.add(cand.di);
+    matchedAdd.add(cand.ai);
+    pairedRenames.push({
+      status: "R100",
+      source: cand.oldPath,
+      path: cand.newPath,
+      renamed: true,
+    });
+  }
+  if (pairedRenames.length === 0) return changes;
+
+  const out = [];
+  for (let i = 0; i < changes.length; i += 1) {
+    if (matchedDel.has(i) || matchedAdd.has(i)) continue;
+    out.push(changes[i]);
+  }
+  out.push(...pairedRenames);
+  return out;
+}
+
 function main() {
   const baseRef = process.env.GATE_BASE_REF || "origin/main";
   const hasOverrideLabel = process.env.GATE_HAS_OVERRIDE === "true";
@@ -1133,7 +1395,7 @@ function main() {
   const nameStatus = checkWorktree
     ? git(["diff", "--name-status", "-z", mergeBase])
     : git(["diff", "--name-status", "-z", `${baseRef}...HEAD`]);
-  const changes = [];
+  let changes = [];
   // NUL-separated records preserve spaces and provide both paths for renames.
   const fields = nameStatus.split("\0");
   for (let i = 0; i < fields.length && fields[i]; i += 1) {
@@ -1159,6 +1421,20 @@ function main() {
       }
       changes.push({ status: "A", source: entry, path: entry, renamed: false });
     }
+    const deletedTestKeys = changes
+      .filter((c) => !c.renamed && c.status.startsWith("D") && TEST_FILE_RE.test(c.path))
+      .map((c) => mergeBase + ":" + c.path);
+    const hasAddedTests = changes.some(
+      (c) => !c.renamed && c.status === "A" && TEST_FILE_RE.test(c.path),
+    );
+    if (deletedTestKeys.length > 0 && hasAddedTests) {
+      const deletedBaseSources = readSourcesAtRefs(deletedTestKeys);
+      changes = pairUnstagedTestMoves(
+        changes,
+        (rel) => deletedBaseSources.get(mergeBase + ":" + rel) ?? null,
+        (rel) => readWorktreeFile(repoRoot, rel),
+      );
+    }
   }
 
   const configPaths = [
@@ -1178,7 +1454,10 @@ function main() {
     ) {
       keys.push(mergeBase + ":" + source);
       if (!checkWorktree) keys.push("HEAD:" + path);
-    } else if ((status.startsWith("A") || status.startsWith("C")) && TEST_FILE_RE.test(path)) {
+    } else if (
+      (renamed && !TEST_FILE_RE.test(source) && TEST_FILE_RE.test(path)) ||
+      ((status.startsWith("A") || status.startsWith("C")) && TEST_FILE_RE.test(path))
+    ) {
       if (!checkWorktree) keys.push("HEAD:" + path);
     }
   }
@@ -1207,6 +1486,8 @@ function main() {
         !isDiscoveredTest(path, headVite, headPlaywright);
       if (!TEST_FILE_RE.test(path) || lostDiscovery) deletedTests.push(source);
       else modifiedTestPaths.push({ path, basePath: source });
+    } else if (renamed && !TEST_FILE_RE.test(source) && TEST_FILE_RE.test(path)) {
+      modifiedTestPaths.push({ path, basePath: null });
     } else if (TEST_FILE_RE.test(path)) {
       if (status.startsWith("D")) deletedTests.push(path);
       else if (status.startsWith("M")) modifiedTestPaths.push({ path, basePath: path });
@@ -1227,6 +1508,8 @@ function main() {
   const checkTrailers = process.env.GATE_CHECK_TRAILERS === "true";
   let commitTrailers;
   if (checkTrailers) {
+    const trailerRoot =
+      repoRoot || realpathSync.native(git(["rev-parse", "--show-toplevel"]).trim());
     const trailerTip = resolveTrailerTip(baseRef);
     const revList = git(["rev-list", `${mergeBase}..${trailerTip}`]).trim();
     const shas = revList ? revList.split(/\r?\n/).filter(Boolean) : [];
@@ -1235,6 +1518,7 @@ function main() {
       message: git(["log", "-1", "--format=%B", sha]),
       authorName: git(["log", "-1", "--format=%an", sha]).trim(),
       authorEmail: git(["log", "-1", "--format=%ae", sha]).trim(),
+      expectedFp12: computeCommitFp12(trailerRoot, sha),
     }));
     const changedPaths = [...new Set(changes.flatMap(({ source, path }) => [source, path]))];
     commitTrailers = {
@@ -1275,12 +1559,12 @@ function main() {
     process.exit(0);
   }
 
-  const nonOverridable = result.violations.filter((v) => v.code === "missing-verified-by-trailer");
+  const nonOverridable = result.violations.filter((v) => NON_OVERRIDABLE_CODES.has(v.code));
   console.error("✖ Gate integrity FAILED — the verification itself was weakened:");
   console.error(lines.join("\n"));
   if (nonOverridable.length > 0 && hasOverrideLabel) {
     console.error(
-      "\nNote: missing `Verified-by:` commit trailers CANNOT be overridden by the `gate-change` label.",
+      "\nNote: missing or stale/forged `Verified-by:` commit trailers CANNOT be overridden by the `gate-change` label.",
     );
   } else {
     console.error(

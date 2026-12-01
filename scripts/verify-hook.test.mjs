@@ -19,14 +19,23 @@ import {
   NEEDS_HUMAN_REL,
   PROOF_DIR_REL,
   REQUIRED_STAGES,
+  RUNTIME_CORE_PATTERNS,
+  RUNTIME_UI_PATTERNS,
   SESSIONS_DIR_REL,
+  clearRepoResolutionCache,
+  collectChangedPaths,
+  computeCommitFp12,
+  computeTreeDigests,
   computeTreeFingerprint,
   evaluateCommitGate,
   evaluateTriggers,
   findGateChangeLabelAttempt,
   isDocsOnlyDiff,
   loadChecksConfig,
+  matchesGlob,
   revokeStamp,
+  sameRepoFamily,
+  scanTestIntegrity,
   verifyEvidenceDetailed,
   verifyStamp,
   writeStamp,
@@ -464,7 +473,7 @@ describe("evidence-check validation", () => {
     const repo = makeTempRepo();
     try {
       // UI edit with only 1 log file -> fail (needs >=2 screenshots)
-      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 2;\n");
+      writeFileSync(join(repo.dir, "src/App.tsx"), "export const v = 2;\n");
       writeValidProofAndEvidence(repo.dir, { proofFiles: ["qa.log"] });
       let res = verifyEvidenceDetailed(repo.dir);
       expect(res.ok).toBe(false);
@@ -484,7 +493,7 @@ describe("evidence-check validation", () => {
       });
       res = verifyEvidenceDetailed(repo.dir);
       expect(res.ok).toBe(false);
-      expect(res.reason).toContain("touched runtime layers");
+      expect(res.reason).toContain("layer-specific runtime proof markers");
 
       // Adding server HTTP log proof -> pass
       writeValidProofAndEvidence(repo.dir, {
@@ -1176,7 +1185,7 @@ describe("Round-2 edge-case hardening", () => {
       expect(verifyEvidenceDetailed(repo.dir).ok).toBe(true);
 
       // Duplicate normalized UI screenshot paths (`.verify/...` + `./.verify/...`) count as 1, not 2!
-      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 99;\n");
+      writeFileSync(join(repo.dir, "src/App.tsx"), "export const v = 99;\n");
       const snap = computeTreeFingerprint(repo.dir);
       writeValidProofAndEvidence(repo.dir, {
         proofFiles: ["light.png"],
@@ -1206,6 +1215,392 @@ describe("Round-2 edge-case hardening", () => {
     } finally {
       repo.cleanup();
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Round-3 security & correctness hardening", () => {
+  it("Item 2: Codex PreToolUse fails closed when only payload.cwd is present (requires workdir or git -C)", () => {
+    const repo = makeTempRepo("dikw-vh-r3-codex-");
+    try {
+      writeFileSync(join(repo.dir, "README.md"), "codex edit\n");
+      const snap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        proofFiles: ["qa.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- docs-and-harness-sync: PASS — ok",
+        ],
+      });
+      repo.git("add", "README.md");
+
+      // Codex with ONLY payload.cwd (no tool_input.workdir, no git -C) -> MUST deny
+      const denyRes = runHookCli(repo.dir, ["codex-pretool"], {
+        input: JSON.stringify({
+          session_id: "codex-r3",
+          cwd: repo.dir,
+          tool_name: "exec_command",
+          tool_input: {
+            cmd: `git commit -m "docs: test" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+          },
+        }),
+      });
+      expect(denyRes.status).toBe(0);
+      const denyPayload = JSON.parse(denyRes.stdout.trim());
+      expect(denyPayload.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(denyPayload.hookSpecificOutput.permissionDecisionReason).toContain("git -C");
+
+      // Codex with explicit `git -C <repo>` -> allowed
+      const allowRes = runHookCli(repo.dir, ["codex-pretool"], {
+        input: JSON.stringify({
+          session_id: "codex-r3",
+          cwd: repo.dir,
+          tool_name: "exec_command",
+          tool_input: {
+            cmd: `git -C "${repo.dir}" commit -m "docs: test" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+          },
+        }),
+      });
+      expect(allowRes.status).toBe(0);
+      expect(allowRes.stdout.trim()).toBe("");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Item 3: rejects --pathspec-from-file and --include commits whose tree cannot be statically verified", () => {
+    const repo = makeTempRepo("dikw-vh-r3-pathspec-");
+    try {
+      writeFileSync(join(repo.dir, "README.md"), "changed\n");
+      writeFileSync(join(repo.dir, "paths.txt"), "README.md\n");
+      repo.git("add", "README.md", "paths.txt");
+      const snap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "full",
+        proofFiles: ["qa.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- docs-and-harness-sync: PASS — ok",
+        ],
+      });
+
+      const resEq = evaluateCommitGate(repo.dir, {
+        command: `git commit --pathspec-from-file=paths.txt -m "test" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+        commandCwd: repo.dir,
+        sessionId: "pathspec-r3-1",
+        client: "claude",
+      });
+      expect(resEq.allowed).toBe(false);
+      expect(resEq.message).toContain("cannot be statically verified");
+
+      const resSpace = evaluateCommitGate(repo.dir, {
+        command: `git commit --pathspec-from-file paths.txt -m "test" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+        commandCwd: repo.dir,
+        sessionId: "pathspec-r3-2",
+        client: "claude",
+      });
+      expect(resSpace.allowed).toBe(false);
+      expect(resSpace.message).toContain("cannot be statically verified");
+
+      const resInclude = evaluateCommitGate(repo.dir, {
+        command: `git commit -i README.md -m "test" -m "Verified-by: verify-check(full)+triggers,fp:${snap.fp12}"`,
+        commandCwd: repo.dir,
+        sessionId: "pathspec-r3-3",
+        client: "claude",
+      });
+      expect(resInclude.allowed).toBe(false);
+      expect(resInclude.message).toContain("cannot be statically verified");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Item 4: blocks unexplained clean HEAD advancement on Stop and allows verified/approved commits", () => {
+    const repo = makeTempRepo("dikw-vh-r3-head-");
+    try {
+      // Verify computeCommitFp12 reproduces real commits bit-for-bit
+      const curRepoDir = resolve(".");
+      expect(computeCommitFp12(curRepoDir, "6aa46ff783db")).toBe("43dac7e8ad25");
+
+      // Start session baseline
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-head", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+
+      // Simulate mutator activity + unverified commit advancing HEAD behind PreToolUse's back
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-head",
+          cwd: repo.dir,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo.dir, "README.md") },
+        }),
+      });
+      writeFileSync(join(repo.dir, "README.md"), "unverified commit\n");
+      repo.git("add", "README.md");
+      repo.git("commit", "--quiet", "-m", "sneaky commit without Verified-by");
+
+      const stopBlocked = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-head", cwd: repo.dir }),
+      });
+      expect(stopBlocked.status).toBe(0);
+      const blockedJson = JSON.parse(stopBlocked.stdout.trim());
+      expect(blockedJson.decision).toBe("block");
+      expect(blockedJson.reason).toContain("HEAD advanced");
+
+      // Amend HEAD with matching Verified-by fp12 -> Stop now allows and refreshes baseline!
+      const headSha = repo.git("rev-parse", "HEAD").trim();
+      const realFp12 = computeCommitFp12(repo.dir, headSha);
+      expect(realFp12).toMatch(/^[0-9a-f]{12}$/);
+      repo.git(
+        "commit",
+        "--quiet",
+        "--amend",
+        "-m",
+        "verified commit",
+        "-m",
+        `Verified-by: verify-check(docs)+triggers,fp:${realFp12}`,
+      );
+
+      const stopAllowed = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-head", cwd: repo.dir }),
+      });
+      expect(stopAllowed.status).toBe(0);
+      expect(stopAllowed.stdout.trim()).toBe("");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Item 5 & 6: enforces single-layer server/core E2E markers and exports aligned runtime patterns", () => {
+    // Item 6 pattern checks
+    expect(
+      RUNTIME_UI_PATTERNS.some((p) => matchesGlob("packages/web-ui/styles/reader.css", p)),
+    ).toBe(true);
+    expect(RUNTIME_UI_PATTERNS.some((p) => matchesGlob("packages/web-ui/package.json", p))).toBe(
+      false,
+    );
+    expect(RUNTIME_CORE_PATTERNS.some((p) => matchesGlob("src/pages/GraphPage.tsx", p))).toBe(true);
+    expect(
+      RUNTIME_CORE_PATTERNS.some((p) =>
+        matchesGlob("packages/web-server/src/auth/coreProxy.ts", p),
+      ),
+    ).toBe(true);
+    expect(
+      RUNTIME_CORE_PATTERNS.some((p) =>
+        matchesGlob("packages/web-ui/src/reader/markdown-runtime.ts", p),
+      ),
+    ).toBe(true);
+
+    // Item 5: single-layer server-only diff
+    const serverRepo = makeTempRepo("dikw-vh-r3-srv-");
+    try {
+      mkdirSync(join(serverRepo.dir, "server"), { recursive: true });
+      writeFileSync(join(serverRepo.dir, "server/api.ts"), "export const x = 1;\n");
+      writeValidProofAndEvidence(serverRepo.dir, {
+        proofFiles: ["unit.log"],
+        triggeredLines: ["- secrets-and-redaction: PASS — clean"],
+        proofLineOverride: `- \`.verify/proof/${computeTreeFingerprint(serverRepo.dir).fp12}/unit.log\` — generic unit output`,
+      });
+      const failSrv = verifyEvidenceDetailed(serverRepo.dir);
+      expect(failSrv.ok).toBe(false);
+      expect(failSrv.reason).toContain("missing: server");
+
+      writeValidProofAndEvidence(serverRepo.dir, {
+        proofFiles: ["unit.log"],
+        triggeredLines: ["- secrets-and-redaction: PASS — clean"],
+        proofLineOverride: `- \`.verify/proof/${computeTreeFingerprint(serverRepo.dir).fp12}/unit.log\` — curl http://127.0.0.1:4173/agent/health 200 OK`,
+      });
+      expect(verifyEvidenceDetailed(serverRepo.dir).ok).toBe(true);
+    } finally {
+      serverRepo.cleanup();
+    }
+
+    // Item 5: single-layer core-only diff
+    const coreRepo = makeTempRepo("dikw-vh-r3-core-");
+    try {
+      mkdirSync(join(coreRepo.dir, "docs"), { recursive: true });
+      writeFileSync(join(coreRepo.dir, "docs/core-contract.md"), "# Core contract\n");
+      writeValidProofAndEvidence(coreRepo.dir, {
+        tier: "docs",
+        proofFiles: ["unit.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- docs-and-harness-sync: PASS — ok",
+        ],
+        proofLineOverride: `- \`.verify/proof/${computeTreeFingerprint(coreRepo.dir).fp12}/unit.log\` — generic core note`,
+      });
+      const failCore = verifyEvidenceDetailed(coreRepo.dir);
+      expect(failCore.ok).toBe(false);
+      expect(failCore.reason).toContain("missing: core");
+
+      writeValidProofAndEvidence(coreRepo.dir, {
+        tier: "docs",
+        proofFiles: ["unit.log"],
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — clean",
+          "- docs-and-harness-sync: PASS — ok",
+        ],
+        proofLineOverride: `- \`.verify/proof/${computeTreeFingerprint(coreRepo.dir).fp12}/unit.log\` — smoke:core GET /v1/health passed`,
+      });
+      expect(verifyEvidenceDetailed(coreRepo.dir).ok).toBe(true);
+    } finally {
+      coreRepo.cleanup();
+    }
+  });
+
+  it("Item 7: detects unhooked MCP edits on Stop in claude sessions with a baseline", () => {
+    const repo = makeTempRepo("dikw-vh-r3-mcp-");
+    try {
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-mcp", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+
+      // Edit file directly without firing any Edit/Write/Bash PreToolUse hook
+      writeFileSync(join(repo.dir, "README.md"), "edited via unhooked MCP tool\n");
+
+      const stopRes = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-mcp", cwd: repo.dir }),
+      });
+      expect(stopRes.status).toBe(0);
+      const parsed = JSON.parse(stopRes.stdout.trim());
+      expect(parsed.decision).toBe("block");
+      expect(parsed.reason).toContain("README.md");
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Item 9, 10 & 11: template literals in test skips, unstaged test move pairing, and strict git index errors", () => {
+    const repo = makeTempRepo("dikw-vh-r3-tests-");
+    try {
+      // Item 9: multi-line template literal containing it.only is NOT flagged
+      writeFileSync(
+        join(repo.dir, "src/template.test.ts"),
+        'const sample = `\n  it.only("fixture", () => {});\n`;\nit("real", () => {\n  expect(sample).toContain("only");\n});\n',
+      );
+      const tplRes = scanTestIntegrity(repo.dir, repo.baseSha, ["src/template.test.ts"]);
+      expect(tplRes.violations).toEqual([]);
+
+      // Item 10: unstaged move of src/app.test.ts -> src/moved.test.ts pairs cleanly
+      rmSync(join(repo.dir, "src/app.test.ts"));
+      writeFileSync(
+        join(repo.dir, "src/moved.test.ts"),
+        'import { it, expect } from "vitest";\nit("works", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+      );
+      const moveOk = scanTestIntegrity(repo.dir, repo.baseSha, [
+        "src/app.test.ts",
+        "src/moved.test.ts",
+      ]);
+      expect(moveOk.violations).toEqual([]);
+
+      // Weakening assertion during unstaged move IS flagged
+      writeFileSync(
+        join(repo.dir, "src/moved.test.ts"),
+        'import { it, expect } from "vitest";\nit("works", () => {\n  expect(1).toBe(1);\n});\n',
+      );
+      const moveWeak = scanTestIntegrity(repo.dir, repo.baseSha, [
+        "src/app.test.ts",
+        "src/moved.test.ts",
+      ]);
+      expect(moveWeak.violations.some((v) => v.kind.includes("test-assertions-removed"))).toBe(
+        true,
+      );
+
+      // Item 11: corrupt .git/index throws in computeTreeDigests and collectChangedPaths
+      writeFileSync(join(repo.dir, ".git/index"), "corrupt-index-bytes");
+      expect(() => computeTreeDigests(repo.dir)).toThrow();
+      expect(() => collectChangedPaths(repo.dir, repo.baseSha)).toThrow();
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("Item 12 & 13: gh api body/comment mentions allowed, label mutations blocked, and memoized repo resolution", () => {
+    // Allowed comment/review edits and non-label PR/issue PATCH fields
+    expect(
+      findGateChangeLabelAttempt(
+        'gh api -X PATCH repos/o/r/issues/comments/99 -f body="Please apply gate-change"',
+      ),
+    ).toBeNull();
+    expect(
+      findGateChangeLabelAttempt(
+        'gh api -X PUT repos/o/r/pulls/42/reviews/7 -f body="Needs gate-change label"',
+      ),
+    ).toBeNull();
+    expect(
+      findGateChangeLabelAttempt(
+        'gh api -X PATCH repos/o/r/pulls/42 -f body="Mentions gate-change" -f title="Update"',
+      ),
+    ).toBeNull();
+
+    // Still blocked: labels fields, /labels endpoint, --input, and GraphQL mutations
+    expect(
+      findGateChangeLabelAttempt("gh api -X PATCH repos/o/r/issues/42 -f labels[]=gate-change"),
+    ).not.toBeNull();
+    expect(
+      findGateChangeLabelAttempt(
+        "gh api -X PATCH repos/o/r/issues/42 -F labels='[\"gate-change\"]'",
+      ),
+    ).not.toBeNull();
+    expect(
+      findGateChangeLabelAttempt("gh api -X PATCH repos/o/r/issues/42 --input gate-change.json"),
+    ).not.toBeNull();
+    expect(
+      findGateChangeLabelAttempt("gh api repos/o/r/issues/42/labels -f labels[]=gate-change"),
+    ).not.toBeNull();
+
+    // Item 13: cache reset + repeated resolution works consistently
+    const curRepoDir = resolve(".");
+    clearRepoResolutionCache();
+    const fam1 = sameRepoFamily(curRepoDir, curRepoDir);
+    const fam2 = sameRepoFamily(curRepoDir, curRepoDir);
+    expect(fam1).toBeTruthy();
+    expect(fam2).toBe(fam1);
+  });
+
+  it("Item 14: reports partial circuit-breaker escalation write failures accurately", () => {
+    const repo = makeTempRepo("dikw-vh-r3-breaker-");
+    try {
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-brk", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      writeFileSync(join(repo.dir, "README.md"), "trigger breaker\n");
+
+      // Trip the 3 blocks first
+      for (let i = 0; i < 3; i += 1) {
+        const res = runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-brk", cwd: repo.dir, stop_hook_active: true }),
+        });
+        expect(JSON.parse(res.stdout.trim()).decision).toBe("block");
+      }
+
+      // Make `.verify/evidence.md` unwritable by placing a directory at that path
+      mkdirSync(join(repo.dir, EVIDENCE_REL), { recursive: true });
+
+      const tripRes = runHookCli(repo.dir, ["claude-stop"], {
+        input: JSON.stringify({ session_id: "s-brk", cwd: repo.dir, stop_hook_active: true }),
+      });
+      expect(tripRes.status).toBe(0);
+      expect(tripRes.stdout.trim()).toBe("");
+      expect(tripRes.stderr).toContain("FAILED to save .verify/evidence.md");
+      const logLines = readFileSync(join(repo.dir, GATE_LOG_REL), "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      const last = logLines.at(-1);
+      expect(last.event).toBe("stop-circuit-breaker-write-failed");
+      expect(last.needs_human_saved).toBe(true);
+      expect(last.blocked_evidence_saved).toBe(false);
+    } finally {
+      repo.cleanup();
     }
   });
 });

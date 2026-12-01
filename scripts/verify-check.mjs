@@ -138,7 +138,10 @@ export function buildStages({
       name: "verify",
       cmd: npmCmd,
       args: ["run", "verify"],
-      env: {},
+      env: {
+        PLAYWRIGHT_LIVE: "",
+        LIVE_WEB_TOOLS: "",
+      },
     },
     {
       name: "check:bundle",

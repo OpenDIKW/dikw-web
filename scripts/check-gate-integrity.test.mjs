@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeCommitFp12,
   countAssertions,
   countSkipMarkers,
   evaluateCommitTrailers,
   evaluateGate,
   isMachineryPath,
+  pairUnstagedTestMoves,
   parseBundleBudgets,
   parseCommitTrailers,
   parseCoverageExclude,
@@ -15,7 +17,9 @@ import {
   parsePlaywrightCiRetries,
   parseVerifyChecksConfig,
   parseVerifySteps,
+  scanSkipMarkersDetailed,
 } from "./check-gate-integrity.mjs";
+import { computeCommitFp12 as hookComputeCommitFp12 } from "./verify-hook.mjs";
 
 // Mirrors the real vite.config.ts layout: a top-level `test.exclude` (3 entries)
 // appears BEFORE the `coverage` block's own `exclude` (5 entries). The parsers must
@@ -1314,15 +1318,42 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
       expect(failRes.status).toBe(1);
       expect(failRes.stderr).toContain("missing-verified-by-trailer");
 
-      // Amend with valid Verified-by trailer -> passes
+      // Amend with mismatched/forged fp12 -> STILL rejected even with GATE_HAS_OVERRIDE=true
       git(
         "commit",
         "--quiet",
         "--amend",
         "-m",
-        "docs: update with trailer",
+        "docs: update with forged fp",
         "-m",
         "Verified-by: verify-check(docs)+triggers,fp:0123456789ab",
+      );
+      const forgedRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GATE_BASE_REF: base,
+          GATE_HAS_OVERRIDE: "true",
+          GATE_CHECK_TRAILERS: "true",
+        },
+      });
+      expect(forgedRes.status).toBe(1);
+      expect(forgedRes.stderr).toContain("stale-or-forged-verified-by-trailer");
+
+      // Amend with the commit's real reconstructed fp12 -> passes
+      const headSha = git("rev-parse", "HEAD").trim();
+      const realFp12 = computeCommitFp12(checkout, headSha);
+      expect(realFp12).toMatch(/^[0-9a-f]{12}$/);
+      expect(realFp12).toBe(hookComputeCommitFp12(checkout, headSha));
+      git(
+        "commit",
+        "--quiet",
+        "--amend",
+        "-m",
+        "docs: update with real fp trailer",
+        "-m",
+        `Verified-by: verify-check(docs)+triggers,fp:${realFp12}`,
       );
       const passRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
         cwd: checkout,
@@ -1338,6 +1369,147 @@ describe("PR commit Verified-by trailer enforcement and bot exemptions", () => {
     } finally {
       const owned = realpathSync.native(checkout);
       if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-trailer-cli-"))
+        rmSync(owned, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Round-3 gate integrity hardening", () => {
+  it("requires gate-change when disabling an existing test even with // verify: allow-skip", () => {
+    const baseTest = 'it("works", () => { expect(1).toBe(1); });\n';
+    const annotatedSkipTest =
+      '// verify: allow-skip - temporarily disabled\nit.skip("works", () => { expect(1).toBe(1); });\n';
+
+    const existingRes = evaluateGate({
+      coverage: { base: VITE_CONFIG_SRC, head: VITE_CONFIG_SRC },
+      bundle: { base: BUNDLE_SRC, head: BUNDLE_SRC },
+      retries: { base: PLAYWRIGHT_SRC, head: PLAYWRIGHT_SRC },
+      modifiedTests: [{ path: "src/foo.test.ts", base: baseTest, head: annotatedSkipTest }],
+      deletedTests: [],
+      machineryTouched: [],
+      hasOverrideLabel: false,
+    });
+    expect(existingRes.ok).toBe(false);
+    expect(existingRes.violations.map((v) => v.code)).toContain("test-skip-added");
+
+    // Brand-new test file (base === null) may still use `// verify: allow-skip`
+    const newTestRes = evaluateGate({
+      coverage: { base: VITE_CONFIG_SRC, head: VITE_CONFIG_SRC },
+      bundle: { base: BUNDLE_SRC, head: BUNDLE_SRC },
+      retries: { base: PLAYWRIGHT_SRC, head: PLAYWRIGHT_SRC },
+      modifiedTests: [{ path: "src/new.test.ts", base: null, head: annotatedSkipTest }],
+      deletedTests: [],
+      machineryTouched: [],
+      hasOverrideLabel: false,
+    });
+    expect(newTestRes.ok).toBe(true);
+  });
+
+  it("preserves multi-line template literal state in scanSkipMarkersDetailed", () => {
+    const src = [
+      "const fixture = `",
+      "  it.only('inside template', () => {});",
+      "  describe.skip('also inside template', () => {});",
+      "`;",
+      'it("real test", () => { expect(fixture).toContain("only"); });',
+    ].join("\n");
+    expect(scanSkipMarkersDetailed(src)).toEqual({
+      onlyCount: 0,
+      unannotatedSkipCount: 0,
+      annotatedSkipCount: 0,
+    });
+  });
+
+  it("matches verify-hook computeCommitFp12 and runs standalone when copied to temp dir", () => {
+    const repoDir = resolve(".");
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    const fpGate = computeCommitFp12(repoDir, headSha);
+    const fpHook = hookComputeCommitFp12(repoDir, headSha);
+    expect(fpGate).toBe(fpHook);
+
+    // Pair unstaged test moves deterministically
+    const paired = pairUnstagedTestMoves(
+      [
+        { status: "D", source: "src/old.test.ts", path: "src/old.test.ts", renamed: false },
+        { status: "A", source: "src/new.test.ts", path: "src/new.test.ts", renamed: false },
+      ],
+      () => 'it("a", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+      () => 'it("a", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+    );
+    expect(paired).toEqual([
+      { status: "R100", source: "src/old.test.ts", path: "src/new.test.ts", renamed: true },
+    ]);
+  });
+
+  it("scans non-test renamed into test discovery and pairs unstaged test moves in CLI", () => {
+    const taskTemp = realpathSync.native(tmpdir());
+    const checkout = mkdtempSync(join(taskTemp, "dikw-gate-r3-cli-"));
+    const env = fixtureGitEnv();
+    const git = (...args) =>
+      execFileSync("git", args, {
+        cwd: checkout,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    try {
+      git("init", "--quiet");
+      writeFileSync(
+        join(checkout, "notes.txt"),
+        'test.only("sneaky", () => { expect(1).toBe(1); });\n',
+      );
+      mkdirSync(join(checkout, "src"), { recursive: true });
+      writeFileSync(
+        join(checkout, "src/old.test.ts"),
+        'it("keeps assertions", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+      );
+      git("add", ".");
+      git("commit", "--quiet", "-m", "Initial");
+      const base = git("rev-parse", "HEAD").trim();
+
+      // (a) Rename non-test `notes.txt` -> `src/notes.spec.ts` containing `test.only`
+      git("mv", "notes.txt", "src/notes.spec.ts");
+      git("commit", "--quiet", "-m", "rename into test");
+      const renameRes = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: { ...env, GATE_BASE_REF: base },
+      });
+      expect(renameRes.status).toBe(1);
+      expect(renameRes.stderr).toContain("test-skip-added");
+
+      // Reset to base and test (b) unstaged test move under GATE_CHECK_WORKTREE=true
+      git("reset", "--hard", "--quiet", base);
+      rmSync(join(checkout, "src/old.test.ts"));
+      writeFileSync(
+        join(checkout, "src/moved.test.ts"),
+        'it("keeps assertions", () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n',
+      );
+      const moveOk = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: { ...env, GATE_BASE_REF: base, GATE_CHECK_WORKTREE: "true" },
+      });
+      expect(moveOk.status).toBe(0);
+
+      // Removing an assertion during the unstaged move MUST still fail
+      writeFileSync(
+        join(checkout, "src/moved.test.ts"),
+        'it("keeps assertions", () => {\n  expect(1).toBe(1);\n});\n',
+      );
+      const moveWeak = spawnSync(process.execPath, [resolve("scripts/check-gate-integrity.mjs")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: { ...env, GATE_BASE_REF: base, GATE_CHECK_WORKTREE: "true" },
+      });
+      expect(moveWeak.status).toBe(1);
+      expect(moveWeak.stderr).toContain("test-assertions-removed");
+    } finally {
+      const owned = realpathSync.native(checkout);
+      if (owned.startsWith(taskTemp) && owned.includes("dikw-gate-r3-cli-"))
         rmSync(owned, { recursive: true, force: true });
     }
   });

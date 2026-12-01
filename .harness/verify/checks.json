@@ -67,6 +67,7 @@
         "src/styles.css",
         "src/{components,pages,state,utils,config,migrations,telemetry}/**",
         "packages/web-ui/src/**",
+        "packages/web-ui/styles/**",
         "public/**"
       ],
       "check": "For runtime UI edits, run dikw-web-verify-frontend in a real browser (light + dark modes, zero console.error/pageerror, saving >=2 screenshots under .verify/proof/<fp12>/), verifying #chat canonical routing, Markdown HTML/table sanitizer allowlists (single-line attribute-free non-nested sup/sub), Pixi #graph controls, and runtime public/config.json fallback (unit-test-only edits do not require browser screenshots).",
@@ -77,7 +78,12 @@
       "when": [
         "packages/web-client/src/core/**",
         "packages/web-client/src/types/index.ts",
-        "packages/web-server/src/agent/{tools,adkTools}.ts",
+        "packages/web-server/src/agent/{tools,adkTools,http,requestRouter}.ts",
+        "packages/web-server/src/auth/{coreProxy,roles}.ts",
+        "packages/web-server/src/runtime/profile.ts",
+        "packages/web-ui/src/reader/markdown-runtime.ts",
+        "src/pages/{GraphPage,OverviewPage,WikiPage,WisdomPage}.tsx",
+        "src/utils/links.ts",
         "docs/core-contract.md",
         "scripts/smoke-core.mjs",
         "scripts/live-core/**",
