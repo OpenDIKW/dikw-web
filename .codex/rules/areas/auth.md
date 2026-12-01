@@ -11,7 +11,7 @@ Refs: `docs/adr/0006-oidc-auth-bff.md`, `docs/deployment.md`.
   - Signed-out loads redirect via CSP-hashed script keeping `pathname + search + hash`; unsafe methods require exact `Origin === DIKW_WEB_PUBLIC_URL`.
   - Admitted responses default `Cache-Control: no-store`; `coreProxy.ts` streams `/v1/*` with `DIKW_SERVER_TOKEN`, sets `Cache-Control: private`, maps Core `401` → `502 core_auth_failed`. Logout without IdP end-session URL lands on `/web/auth/signed-out`, never `/`.
 - **Sealed & renewable sessions**:
-  - `sessionStore.ts` (`auth.sqlite`) stores SHA-256 session-id hashes + AES-256-GCM sealed records; tokens and login `iat` stay server-only.
+  - `sessionStore.ts` (`auth.sqlite`) stores SHA-256 session-id hashes + AES-256-GCM sealed records; access/refresh tokens and login `iat` stay server-only (ID token appears only as `id_token_hint` on `303` IdP `end_session_endpoint` logout redirects).
   - Renewable sessions extend idle TTL (`sessionTtlSeconds`) capped at original sign-in + `sessionMaxSeconds` (non-renewable sessions keep a fixed TTL).
   - Refresh grants are single-flight per session: enforce `sub`, delete (`401`) on `invalid_grant`, return `503` retaining session on transient faults; late callbacks never revive deleted/expired sessions or overwrite rotated credentials.
   - Optional `validateSession` (e.g. workbench-owned, server-only `server/auth/casdoor.ts`) runs on **every protected request** (even between refreshes) to enforce current role/revocation (`401`/`403`; transient faults → `503` keeping session).
@@ -21,4 +21,4 @@ Refs: `docs/adr/0006-oidc-auth-bff.md`, `docs/deployment.md`.
   - `/web/*` jobs enforce `<family>` + owner `sub` (`404` otherwise) under the process-wide cap of 16 live (`pending`/`running`) jobs across families/owners (terminal records excluded).
 - **Browser fail-closed**:
   - `loadAuth()` (`GET /web/auth/me`, 5s cap) treats `{ enabled: false }`, `404`, and non-JSON HTML fallbacks as auth-off; 5xx, timeout, unreachable, or `enabled: true` with missing/unusable role throws `AuthProbeError` → `StartupError` (fail-closed).
-  - Auth-mode SPA uses same-origin empty URL/token, hides viewer-forbidden controls, redirects `/v1|/agent|/web` `401` to login once.
+  - Auth-mode SPA uses same-origin empty URL/token, hides viewer-forbidden controls, and redirects same-origin `/v1|/agent|/web` `401` to login once (never cross-origin `401`).

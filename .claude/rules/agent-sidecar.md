@@ -19,7 +19,8 @@ Refs: `docs/agent.md`, `docs/observability.md`, `packages/web-server/README.md`,
 
 - **Runtime & profiles**:
   - Dev: `@opendikw/web-server/vite` `createApplicationPlugins()`; prod: `/runtime` `createWebRuntime` from `server/agent/standalone.ts` (app owns listen/signals; factory owns SQLite/jobs + idempotent `close()`).
-  - Entry-fixed `workbench`/`mbweb` profiles: `mbweb` precedes Vite proxy/sidecars, requires OIDC + public `DIKW_WEB_CORE_ID` in prod, denies maintenance/unknown APIs, and scopes cookie/ADK app names.
+  - Entry-fixed `workbench`/`mbweb` profiles: `mbweb` precedes Vite proxy/sidecars, requires OIDC + public `DIKW_WEB_CORE_ID` in prod, and scopes cookie/ADK app names.
+  - `mbweb` denies agent maintenance proposals, traces, task list/cancel, and unlisted management routes while keeping role-gated Core `POST /v1/ingest` and `POST /v1/synth` allowed.
   - Deployment isolation (not profile-enforced): run each application's BFF in a separate process with its own OIDC client, session secret, `DIKW_AGENT_SESSIONS_DIR`, and volume (shared Core KB remains shared).
 - **Frozen contracts**:
   - `/agent/*` runs Google ADK (`MiniMaxLlm` Anthropic-compatible default, or server-only `ModelResolver` in OIDC + `validateSession`) on `.agent-sessions/agent.sqlite` (`DatabaseSessionService`, no JSON migration).
