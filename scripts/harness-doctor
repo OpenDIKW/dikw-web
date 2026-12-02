@@ -153,10 +153,11 @@ function makeNodeHookCommand(scriptParts, args, exitZero) {
     `const st=x=>fs.lstatSync(x,{throwIfNoEntry:false});` +
     `const nf=x=>{const t=st(x);return Boolean(t&&t.isFile())};` +
     `const nd=x=>{const t=st(x);return Boolean(t&&t.isDirectory())};` +
-    `const ok=d=>{if(nd(p.join(d,'scripts'))&&nf(p.join(d,'scripts','harness-doctor'))){}else return false;` +
+    `const ok=d=>{const dr=p.join(d,'scripts','harness-doctor');if(nd(p.join(d,'scripts'))&&nf(dr)){}else return false;` +
     `if(nf(p.join(d,'scripts','verify-hook.mjs')))return true;` +
-    `try{const hd=p.join(d,'.harness'),mf=p.join(hd,'manifest.json');if(nd(hd)&&nf(mf)){}else return false;` +
-    `const m=JSON.parse(fs.readFileSync(mf,'utf8'));return Boolean(m&&m.sessionStart&&m.sessionStart.command==='${command}')}catch{return false}};` +
+    `const hd=p.join(d,'.harness'),mf=p.join(hd,'manifest.json');if(nd(hd)){}else return false;` +
+    `try{if(nf(mf)){const m=JSON.parse(fs.readFileSync(mf,'utf8'));return Boolean(m&&m.sessionStart&&m.sessionStart.command==='${command}')}}catch{}` +
+    `try{return fs.readFileSync(dr,'utf8').includes('${command}')}catch{return false}};` +
     `const up=s=>{if(typeof s==='string'&&s){let d=p.resolve(s);for(;;){if(ok(d))return d;const n=p.dirname(d);if(n===d)return'';d=n}}return''};` +
     `let j={};try{j=JSON.parse(b.toString('utf8'))}catch{}` +
     `const c=[process.env.CLAUDE_PROJECT_DIR,process.env.CODEX_PROJECT_DIR,process.cwd(),...(Array.isArray(j.workspacePaths)?j.workspacePaths:[]),j.cwd];` +

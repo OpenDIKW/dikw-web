@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -656,27 +657,256 @@ describe("in a fresh worktree", () => {
     expect(clFourth.status).toBe(0);
     expect(clFourth.stdout.trim()).toBe("");
 
-    // (c) Missing `scripts/verify-hook.mjs` (e.g. checked out to an older commit) fails open cleanly!
+    // (c) Current `.harness/` checkout where `scripts/verify-hook.mjs` is deleted (or replaced by a symlink)
+    // MUST block PreToolUse and trigger bounded 3-try Stop recovery across all 3 clients.
     rmSync(join(linked, "scripts/verify-hook.mjs"));
     writeFileSync(
       join(linked, ".harness/manifest.json"),
       readFileSync(join(repo, ".harness/manifest.json")),
     );
-    const clOld = runShellHook(
+    const clMissing = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-missing", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(clMissing.status).toBe(2);
+    expect(clMissing.stderr).toContain("verify-hook.mjs failed to run (exit missing)");
+
+    const cxMissing = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-missing", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(cxMissing.status).toBe(0);
+    const cxMissingParsed = JSON.parse(cxMissing.stdout.trim());
+    expect(cxMissingParsed.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(cxMissingParsed.hookSpecificOutput.permissionDecisionReason).toContain("exit missing");
+
+    for (const [idx, toolCall] of [
+      [0, { name: "run_command", args: { CommandLine: "echo hi" } }],
+      [1, { name: "write_file", args: { Path: join(linked, "README.md") } }],
+    ]) {
+      const agyMissing = runShellHook(
+        agy["verify-before-commit"].PreToolUse[idx].hooks[0].command,
+        { conversationId: "s-missing", toolCall },
+        {},
+        linked,
+      );
+      expect(agyMissing.status).toBe(0);
+      const parsed = JSON.parse(agyMissing.stdout.trim());
+      expect(parsed.decision).toBe("deny");
+      expect(parsed.reason).toContain("exit missing");
+    }
+
+    // Bounded 3-try Stop recovery when `scripts/verify-hook.mjs` is missing on Antigravity
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const res = runShellHook(
+        agy["verify-before-stop"].Stop[0].command,
+        { conversationId: "s-missing", continuationActive: attempt > 1 },
+        {},
+        linked,
+      );
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout.trim());
+      expect(parsed.decision).toBe("continue");
+      expect(parsed.reason).toContain(`attempt ${attempt}/3`);
+    }
+    const agyMissingFourth = runShellHook(
+      agy["verify-before-stop"].Stop[0].command,
+      { conversationId: "s-missing", continuationActive: true },
+      {},
+      linked,
+    );
+    expect(agyMissingFourth.status).toBe(0);
+    expect(JSON.parse(agyMissingFourth.stdout.trim()).decision).toBe("allow");
+
+    // Bounded 3-try Stop recovery when `scripts/verify-hook.mjs` is missing on Claude & Codex
+    for (const stopCmd of [
+      claude.hooks.Stop[0].hooks[0].command,
+      codex.hooks.Stop[0].hooks[0].command,
+    ]) {
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const res = runShellHook(
+          stopCmd,
+          { session_id: "s-missing", stop_hook_active: attempt > 1 },
+          {},
+          linked,
+        );
+        expect(res.status).toBe(0);
+        const parsed = JSON.parse(res.stdout.trim());
+        expect(parsed.decision).toBe("block");
+        expect(parsed.reason).toContain(`attempt ${attempt}/3`);
+      }
+      const fourth = runShellHook(
+        stopCmd,
+        { session_id: "s-missing", stop_hook_active: true },
+        {},
+        linked,
+      );
+      expect(fourth.status).toBe(0);
+      expect(fourth.stdout.trim()).toBe("");
+    }
+
+    // Missing `scripts/verify-hook.mjs` PLUS corrupted `.harness/manifest.json` in a `.harness/` checkout
+    // must still identify `dikw-web` via `scripts/harness-doctor` and block.
+    writeFileSync(join(linked, ".harness/manifest.json"), "{ broken json");
+    const clBothBroken = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-missing-both", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(clBothBroken.status).toBe(2);
+    expect(clBothBroken.stderr).toContain("exit missing");
+    writeFileSync(
+      join(linked, ".harness/manifest.json"),
+      readFileSync(join(repo, ".harness/manifest.json")),
+    );
+
+    // Symlinked `scripts/verify-hook.mjs` must NEVER be executed and must route to the same block/recovery path.
+    if (process.platform !== "win32") {
+      const rogueTarget = join(temp, "rogue-verify-hook.mjs");
+      const markerFile = join(temp, "rogue-executed.txt");
+      writeFileSync(
+        rogueTarget,
+        `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "ran");\n`,
+      );
+      symlinkSync(rogueTarget, join(linked, "scripts/verify-hook.mjs"));
+
+      const clSymlink = runShellHook(
+        claude.hooks.PreToolUse[0].hooks[0].command,
+        { session_id: "s-symlink", tool_name: "Bash", tool_input: { command: "echo hi" } },
+        {},
+        linked,
+      );
+      expect(clSymlink.status).toBe(2);
+      expect(clSymlink.stderr).toContain("exit missing");
+      expect(existsSync(markerFile)).toBe(false);
+
+      const agySymlinkStop = runShellHook(
+        agy["verify-before-stop"].Stop[0].command,
+        { conversationId: "s-symlink", continuationActive: false },
+        {},
+        linked,
+      );
+      expect(agySymlinkStop.status).toBe(0);
+      expect(JSON.parse(agySymlinkStop.stdout.trim()).decision).toBe("continue");
+      expect(existsSync(markerFile)).toBe(false);
+
+      rmSync(join(linked, "scripts/verify-hook.mjs"));
+    }
+
+    // (d) Legacy pre-`.harness/` checkout (e.g., older `harness/`-only branch without `.harness/`
+    // and without `scripts/verify-hook.mjs`) fails open cleanly without creating `.verify/`.
+    const legacyRepo = join(temp, "legacy-checkout");
+    mkdirSync(join(legacyRepo, "scripts"), { recursive: true });
+    mkdirSync(join(legacyRepo, "harness"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: legacyRepo, env: childEnv });
+    cpSync(join(repo, "scripts/harness-doctor"), join(legacyRepo, "scripts/harness-doctor"));
+    writeFileSync(
+      join(legacyRepo, "harness/manifest.json"),
+      JSON.stringify({
+        sessionStart: { name: "harness-doctor", command: "node scripts/harness-doctor" },
+      }),
+    );
+
+    const clLegacyPre = runShellHook(
       claude.hooks.PreToolUse[0].hooks[0].command,
       { session_id: "s-old", tool_name: "Bash", tool_input: { command: "echo hi" } },
       {},
-      linked,
+      legacyRepo,
     );
-    expect(clOld.status).toBe(0);
-    const agyOldStop = runShellHook(
-      agy["verify-before-stop"].Stop[0].command,
-      { conversationId: "s-old" },
+    expect(clLegacyPre.status).toBe(0);
+    expect(clLegacyPre.stdout).toBe("");
+    expect(clLegacyPre.stderr).toBe("");
+
+    const cxLegacyPre = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-old", tool_name: "Bash", tool_input: { command: "echo hi" } },
       {},
-      linked,
+      legacyRepo,
     );
-    expect(agyOldStop.status).toBe(0);
-    expect(JSON.parse(agyOldStop.stdout.trim()).decision).toBe("allow");
+    expect(cxLegacyPre.status).toBe(0);
+    expect(cxLegacyPre.stdout).toBe("");
+
+    const agyLegacyPre = runShellHook(
+      agy["verify-before-commit"].PreToolUse[0].hooks[0].command,
+      {
+        conversationId: "s-old",
+        toolCall: { name: "run_command", args: { CommandLine: "echo hi" } },
+      },
+      {},
+      legacyRepo,
+    );
+    expect(agyLegacyPre.status).toBe(0);
+    expect(agyLegacyPre.stdout).toBe("");
+
+    const clLegacyStop = runShellHook(
+      claude.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-old", stop_hook_active: false },
+      {},
+      legacyRepo,
+    );
+    expect(clLegacyStop.status).toBe(0);
+    expect(clLegacyStop.stdout).toBe("");
+
+    const cxLegacyStop = runShellHook(
+      codex.hooks.Stop[0].hooks[0].command,
+      { session_id: "s-old", stop_hook_active: false },
+      {},
+      legacyRepo,
+    );
+    expect(cxLegacyStop.status).toBe(0);
+    expect(cxLegacyStop.stdout).toBe("");
+
+    const agyLegacyStop = runShellHook(
+      agy["verify-before-stop"].Stop[0].command,
+      { conversationId: "s-old", continuationActive: false },
+      {},
+      legacyRepo,
+    );
+    expect(agyLegacyStop.status).toBe(0);
+    expect(JSON.parse(agyLegacyStop.stdout.trim()).decision).toBe("allow");
+    expect(existsSync(join(legacyRepo, ".verify"))).toBe(false);
+
+    // (e) Foreign `.harness/` repo (e.g., Python `dikw-core` with `.harness/` and Python `scripts/harness-doctor`)
+    // MUST still fail open and never be misidentified as a `dikw-web` checkout missing `verify-hook.mjs`.
+    const foreignCore = join(temp, "foreign-python-core");
+    mkdirSync(join(foreignCore, "scripts"), { recursive: true });
+    mkdirSync(join(foreignCore, ".harness"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: foreignCore, env: childEnv });
+    writeFileSync(
+      join(foreignCore, "scripts/harness-doctor"),
+      "#!/usr/bin/env python3\nprint('ok')\n",
+    );
+    writeFileSync(
+      join(foreignCore, ".harness/manifest.json"),
+      JSON.stringify({
+        sessionStart: {
+          name: "harness-doctor",
+          command: "uv run --offline --no-project python scripts/harness-doctor",
+        },
+      }),
+    );
+    const clForeignPre = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-foreign", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      foreignCore,
+    );
+    expect(clForeignPre.status).toBe(0);
+    expect(clForeignPre.stderr).toBe("");
+    const agyForeignStop = runShellHook(
+      agy["verify-before-stop"].Stop[0].command,
+      { conversationId: "s-foreign", continuationActive: false },
+      {},
+      foreignCore,
+    );
+    expect(agyForeignStop.status).toBe(0);
+    expect(JSON.parse(agyForeignStop.stdout.trim()).decision).toBe("allow");
+    expect(existsSync(join(foreignCore, ".verify"))).toBe(false);
   });
 
   it("keeps .harness/verify/checks.json UI and Core patterns in 1:1 parity with verify-hook.mjs", () => {
