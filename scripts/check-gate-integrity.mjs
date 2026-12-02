@@ -167,6 +167,8 @@ const REGEX_PREV_KEYWORDS = new Set([
   "do",
 ]);
 
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
 function canStartRegexLiteral(codeSoFar) {
   const trimmed = codeSoFar.trimEnd();
   if (!trimmed) return true;
@@ -180,6 +182,30 @@ function canStartRegexLiteral(codeSoFar) {
       return false;
     }
     return true;
+  }
+  if (last === ")") {
+    // Distinguish control-statement parens (`if (cond) /re/`, `while (x) /re/`, `for (...) /re/`)
+    // from expression parens (`(a + b) / c`, `fn() / 2`).
+    let depth = 0;
+    let openIdx = -1;
+    for (let k = trimmed.length - 1; k >= 0; k -= 1) {
+      if (trimmed[k] === ")") depth += 1;
+      else if (trimmed[k] === "(") {
+        depth -= 1;
+        if (depth === 0) {
+          openIdx = k;
+          break;
+        }
+      }
+    }
+    if (openIdx >= 0) {
+      const beforeParen = trimmed.slice(0, openIdx).trimEnd();
+      const kwMatch = beforeParen.match(/(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][\w$]*)$/);
+      if (kwMatch && CONTROL_PAREN_KEYWORDS.has(kwMatch[1])) {
+        return true;
+      }
+    }
+    return false;
   }
   const wordMatch = trimmed.match(/([A-Za-z_$][\w$]*)$/);
   if (wordMatch) {

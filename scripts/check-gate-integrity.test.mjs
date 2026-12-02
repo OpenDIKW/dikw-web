@@ -1571,19 +1571,27 @@ describe("Round-3 gate integrity hardening", () => {
 
   it("ignores regex literals in skip scanner, allows documenting existing skips, rejects unverifiable trailers, and honors PR_HEAD_SHA", () => {
     const itSkip = "it." + "skip";
+    const testSkip = "test." + "skip";
     const descOnly = "describe." + "only";
-    // Regex literals are test data, not executable skip markers
+    // Regex literals (including unescaped dots and after `if (...)` control parens) are test data, not executable skip markers
     const regexSrc = [
-      `expect(src).toMatch(/${itSkip.replace(".", "\\.")}/);`,
-      `const re = /${descOnly.replace(".", "\\.")}/g;`,
-      `const ratio = a / b;`,
+      `expect(src).toMatch(/${itSkip}/);`,
+      `const re = /${descOnly}/g;`,
+      `if (debug) /${testSkip}/.test(message);`,
+      `while (ok && (a || b)) /${descOnly}/.test(message);`,
+      `const ratio = (a + b) / c;`,
     ].join("\n");
     expect(scanSkipMarkersDetailed(regexSrc)).toEqual({
       onlyCount: 0,
       unannotatedSkipCount: 0,
       annotatedSkipCount: 0,
     });
-    expect(scanSkipMarkersDetailed(`const r = a / b; ${itSkip}("real", () => {});`)).toEqual({
+    expect(scanSkipMarkersDetailed(`const r = (a + b) / c; ${itSkip}("real", () => {});`)).toEqual({
+      onlyCount: 0,
+      unannotatedSkipCount: 1,
+      annotatedSkipCount: 0,
+    });
+    expect(scanSkipMarkersDetailed(`const r = fn(x) / 2; ${testSkip}("real", () => {});`)).toEqual({
       onlyCount: 0,
       unannotatedSkipCount: 1,
       annotatedSkipCount: 0,
@@ -1718,6 +1726,7 @@ describe("Round-3 gate integrity hardening", () => {
         encoding: "utf8",
         env: {
           ...env,
+          PR_HEAD_SHA: "",
           GATE_BASE_REF: base,
           GATE_CHECK_TRAILERS: "true",
           GATE_HAS_OVERRIDE: "false",

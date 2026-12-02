@@ -81,7 +81,16 @@ export function captureFileStatSnapshot(repoRoot, extraPaths = []) {
   }
   const snapshot = new Map();
   for (const rel of [...paths].sort()) {
-    const st = lstatSync(join(repoRoot, rel), { bigint: true, throwIfNoEntry: false });
+    let st;
+    try {
+      st = lstatSync(join(repoRoot, rel), { bigint: true, throwIfNoEntry: false });
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        st = undefined;
+      } else {
+        throw err;
+      }
+    }
     snapshot.set(
       rel,
       st ? `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}` : "MISSING",

@@ -1677,6 +1677,27 @@ describe("PR #287 Round 2 hardening (multi-layer, theme, amend, Stop HEAD & CRLF
       expect(uiOnlyRes.ok).toBe(false);
       expect(uiOnlyRes.reason).toContain("core");
 
+      // Combined description citing 2 neutral-named screenshots with both words ("light captured; dark pending")
+      // MUST NOT treat both images as covering both themes!
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["shot-a.png", "shot-b.png", "core-smoke.log"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/shot-a.png\`, \`.verify/proof/${snap.fp12}/shot-b.png\` — light screenshots captured; dark capture pending\n` +
+          `- \`.verify/proof/${snap.fp12}/core-smoke.log\` — smoke:core against live dikw-core /v1`,
+      });
+      const ambiguousThemeRes = verifyEvidenceDetailed(repo.dir);
+      expect(ambiguousThemeRes.ok).toBe(false);
+      expect(ambiguousThemeRes.reason).toContain("light and dark");
+
+      // Explicit per-image clause labeling on one line (`a.png (light), b.png (dark)`) passes!
+      writeValidProofAndEvidence(repo.dir, {
+        proofFiles: ["shot-a.png", "shot-b.png", "core-smoke.log"],
+        proofLineOverride:
+          `- \`.verify/proof/${snap.fp12}/shot-a.png\` (light), \`.verify/proof/${snap.fp12}/shot-b.png\` (dark)\n` +
+          `- \`.verify/proof/${snap.fp12}/core-smoke.log\` — smoke:core against live dikw-core /v1`,
+      });
+      expect(verifyEvidenceDetailed(repo.dir).ok).toBe(true);
+
       // Distinct light + dark screenshots + Core proof passes!
       writeValidProofAndEvidence(repo.dir, {
         proofFiles: ["light.png", "dark.png", "core-smoke.log"],
@@ -1816,6 +1837,79 @@ describe("PR #287 Round 2 hardening (multi-layer, theme, amend, Stop HEAD & CRLF
       );
       expect(stopUnhooked.decision).toBe("block");
       expect(stopUnhooked.reason).toContain("src/app.ts");
+
+      // (d) Peer session touched `src/app.ts` with version v1; reader allows v1,
+      //     but a later unverified edit v2 to `src/app.ts` MUST NOT be excluded by peer path alone!
+      repo.git("checkout", "--", "src/app.ts");
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-digest-self", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      await new Promise((r) => setTimeout(r, 15));
+      const peerContent = "export const v = 101;\n";
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-digest-peer",
+          cwd: repo.dir,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo.dir, "src/app.ts"), content: peerContent },
+        }),
+      });
+      writeFileSync(join(repo.dir, "src/app.ts"), peerContent);
+      // Matching peer version v1 -> allowed for unrelated session
+      expect(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-digest-self", cwd: repo.dir }),
+        }).stdout.trim(),
+      ).toBe("");
+      // Now a different unverified edit v2 lands on `src/app.ts` -> Stop MUST block (not exclude by path name)
+      writeFileSync(join(repo.dir, "src/app.ts"), "export const v = 202;\n");
+      const stopDiffFromPeer = JSON.parse(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-digest-self", cwd: repo.dir }),
+        }).stdout.trim(),
+      );
+      expect(stopDiffFromPeer.decision).toBe("block");
+      expect(stopDiffFromPeer.reason).toContain("src/app.ts");
+
+      // (e) Non-empty effectiveDelta with valid stamp+evidence MUST STILL block if HEAD advanced via an unverified commit!
+      repo.git("checkout", "--", "src/app.ts");
+      expect(
+        runHookCli(repo.dir, ["claude-session-start"], {
+          input: JSON.stringify({ session_id: "s-head-plus-dirty", cwd: repo.dir }),
+        }).status,
+      ).toBe(0);
+      runHookCli(repo.dir, ["claude-pretool"], {
+        input: JSON.stringify({
+          session_id: "s-head-plus-dirty",
+          cwd: repo.dir,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo.dir, "README.md"), content: "# Unverified commit\n" },
+        }),
+      });
+      writeFileSync(join(repo.dir, "README.md"), "# Unverified commit\n");
+      repo.git("add", "README.md");
+      repo.git("commit", "--quiet", "-m", "unverified commit before dirty edit");
+      // Separate dirty edit is verified with matching stamp + evidence, yet HEAD is still unverified
+      writeFileSync(join(repo.dir, "README.md"), "# Verified dirty edit\n");
+      const dirtySnap = computeTreeFingerprint(repo.dir);
+      writeValidProofAndEvidence(repo.dir, {
+        tier: "docs",
+        triggeredLines: [
+          "- secrets-and-redaction: PASS — checked",
+          "- docs-and-harness-sync: PASS — checked",
+        ],
+        proofFiles: ["cli.log"],
+        proofLineOverride: `- \`.verify/proof/${dirtySnap.fp12}/cli.log\` — verified`,
+      });
+      const stopHeadPlusDirty = JSON.parse(
+        runHookCli(repo.dir, ["claude-stop"], {
+          input: JSON.stringify({ session_id: "s-head-plus-dirty", cwd: repo.dir }),
+        }).stdout.trim(),
+      );
+      expect(stopHeadPlusDirty.decision).toBe("block");
+      expect(stopHeadPlusDirty.reason).toContain("HEAD advanced");
     } finally {
       repo.cleanup();
     }

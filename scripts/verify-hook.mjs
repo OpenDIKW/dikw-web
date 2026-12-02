@@ -2710,6 +2710,7 @@ function defaultSessionState(sessionId, client = "unknown") {
     baseline_digests: {},
     baseline_created_at: "",
     touched_paths: [],
+    touched_digests: {},
     ran_shell_mutator: false,
     last_approved_precommit_head: "",
     commit_blocks: 0,
@@ -2744,6 +2745,17 @@ function loadSessionFile(filePath, repoRoot = null) {
     for (const [k, v] of Object.entries(digestsRaw)) digests[String(k)] = String(v);
   }
   const touched = Array.isArray(raw.touched_paths) ? raw.touched_paths.map(String) : [];
+  const touchedDigestsRaw = raw.touched_digests;
+  const touchedDigests = {};
+  if (
+    touchedDigestsRaw &&
+    typeof touchedDigestsRaw === "object" &&
+    !Array.isArray(touchedDigestsRaw)
+  ) {
+    for (const [k, v] of Object.entries(touchedDigestsRaw)) {
+      touchedDigests[String(k)] = String(v);
+    }
+  }
   return {
     session_id: String(raw.session_id || "default"),
     client: String(raw.client || "unknown"),
@@ -2752,6 +2764,7 @@ function loadSessionFile(filePath, repoRoot = null) {
     baseline_digests: digests,
     baseline_created_at: String(raw.baseline_created_at || ""),
     touched_paths: touched,
+    touched_digests: touchedDigests,
     ran_shell_mutator: Boolean(raw.ran_shell_mutator),
     last_approved_precommit_head: String(raw.last_approved_precommit_head || ""),
     commit_blocks: Number.isInteger(raw.commit_blocks) ? raw.commit_blocks : 0,
@@ -2779,6 +2792,10 @@ function saveSession(repoRoot, session) {
     baseline_digests: session.baseline_digests,
     baseline_created_at: session.baseline_created_at,
     touched_paths: [...new Set(session.touched_paths)].sort(),
+    touched_digests:
+      session.touched_digests && typeof session.touched_digests === "object"
+        ? session.touched_digests
+        : {},
     ran_shell_mutator: session.ran_shell_mutator,
     last_approved_precommit_head: String(session.last_approved_precommit_head || ""),
     commit_blocks: session.commit_blocks,
@@ -3597,6 +3614,32 @@ function hasDistinctLightAndDarkImageProofs(e2eRaw, imageProofs) {
     const lineHasLight = LIGHT_THEME_WORD_RE.test(lineText);
     const lineHasDark = DARK_THEME_WORD_RE.test(lineText);
 
+    // For lines citing multiple images with both theme words, only assign a theme from a
+    // clause that identifies a single screenshot (e.g. `a.png (light), b.png (dark)`),
+    // never from a combined/ambiguous description (e.g. `a.png, b.png — light captured; dark pending`).
+    const clauseThemes = new Map();
+    if (lineHasLight && lineHasDark && lineImages.length >= 2) {
+      for (const clause of line.split(/[,;|]/)) {
+        const clauseCands = extractE2eProofCandidates(clause);
+        const clauseImages = [];
+        for (const raw of clauseCands) {
+          const norm = posix.normalize(raw.replaceAll("\\", "/"));
+          if (validSet.has(norm) && !clauseImages.includes(norm)) {
+            clauseImages.push(norm);
+          }
+        }
+        if (clauseImages.length !== 1) continue;
+        let clauseText = clause;
+        for (const raw of clauseCands) {
+          clauseText = clauseText.replaceAll(raw, " ");
+        }
+        const cLight = LIGHT_THEME_WORD_RE.test(clauseText);
+        const cDark = DARK_THEME_WORD_RE.test(clauseText);
+        if (cLight && !cDark) clauseThemes.set(clauseImages[0], "light");
+        else if (cDark && !cLight) clauseThemes.set(clauseImages[0], "dark");
+      }
+    }
+
     for (const img of lineImages) {
       const name = basename(img);
       const nameLight = LIGHT_THEME_WORD_RE.test(name);
@@ -3609,8 +3652,9 @@ function hasDistinctLightAndDarkImageProofs(e2eRaw, imageProofs) {
         lightImages.add(img);
       } else if (lineHasDark && !lineHasLight) {
         darkImages.add(img);
-      } else if (lineHasLight && lineHasDark && lineImages.length >= 2) {
+      } else if (clauseThemes.get(img) === "light") {
         lightImages.add(img);
+      } else if (clauseThemes.get(img) === "dark") {
         darkImages.add(img);
       }
     }
@@ -4770,6 +4814,93 @@ function extractEditFilePaths(toolName, toolInput) {
   return [...new Set(paths)];
 }
 
+function computeSingleFileDigest(familyRoot, rel) {
+  const target = join(familyRoot, rel);
+  const st = safeLstat(target);
+  if (!st) return "DELETED";
+  if (st.isSymbolicLink()) return `SYMLINK:${readlinkSync(target)}`;
+  if (st.isFile()) {
+    const executable = process.platform === "win32" ? false : Boolean(st.mode & 0o111);
+    const tag = executable ? "EXEC:" : "FILE:";
+    const normalized = normalizeBlobForFingerprint(readFileSync(target), rel);
+    const hash = createHash("sha256").update(normalized).digest("hex");
+    return tag + hash;
+  }
+  return "DELETED";
+}
+
+function predictEditDigest(familyRoot, rel, toolName, toolInput) {
+  if (!toolInput || typeof toolInput !== "object") return null;
+  const target = join(familyRoot, rel);
+  const st = safeLstat(target);
+  if (st && st.isSymbolicLink()) return null;
+  const executable =
+    st && st.isFile() && process.platform !== "win32" ? Boolean(st.mode & 0o111) : false;
+  const tag = executable ? "EXEC:" : "FILE:";
+  const digestText = (text) => {
+    const normalized = normalizeBlobForFingerprint(Buffer.from(text, "utf8"), rel);
+    return tag + createHash("sha256").update(normalized).digest("hex");
+  };
+
+  if (toolName === "write_file" || toolName === "Write") {
+    const content =
+      typeof toolInput.Content === "string"
+        ? toolInput.Content
+        : typeof toolInput.content === "string"
+          ? toolInput.content
+          : null;
+    if (content === null) return null;
+    if (toolInput.Append === true && st && st.isFile()) {
+      try {
+        return digestText(readFileSync(target, "utf8") + content);
+      } catch {
+        return null;
+      }
+    }
+    return digestText(content);
+  }
+
+  if (toolName === "edit_file" || toolName === "Edit") {
+    if (!st || !st.isFile()) return null;
+    try {
+      const existing = readFileSync(target, "utf8");
+      if (typeof toolInput.Target === "string" && typeof toolInput.Replacement === "string") {
+        if (!toolInput.Target || !existing.includes(toolInput.Target)) return null;
+        return digestText(existing.replaceAll(toolInput.Target, toolInput.Replacement));
+      }
+      if (typeof toolInput.old_string === "string" && typeof toolInput.new_string === "string") {
+        if (!toolInput.old_string || !existing.includes(toolInput.old_string)) return null;
+        const next = toolInput.replace_all
+          ? existing.replaceAll(toolInput.old_string, toolInput.new_string)
+          : existing.replace(toolInput.old_string, toolInput.new_string);
+        return digestText(next);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (toolName === "MultiEdit" && Array.isArray(toolInput.edits)) {
+    if (!st || !st.isFile()) return null;
+    try {
+      let current = readFileSync(target, "utf8");
+      for (const edit of toolInput.edits) {
+        if (!edit || typeof edit !== "object") return null;
+        if (typeof edit.old_string !== "string" || typeof edit.new_string !== "string") return null;
+        if (!edit.old_string || !current.includes(edit.old_string)) return null;
+        current = edit.replace_all
+          ? current.replaceAll(edit.old_string, edit.new_string)
+          : current.replace(edit.old_string, edit.new_string);
+      }
+      return digestText(current);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function tagEditToolAttribution(repoRoot, { toolName, toolInput, baseCwd, sessionId, client }) {
   const rawPaths = extractEditFilePaths(toolName, toolInput);
   if (rawPaths.length === 0) return;
@@ -4801,7 +4932,31 @@ function tagEditToolAttribution(repoRoot, { toolName, toolInput, baseCwd, sessio
   for (const [familyRoot, rels] of byRoot.entries()) {
     const sess = loadSession(familyRoot, sessionId, client);
     ensureSessionBaseline(familyRoot, sess, client);
+    if (!sess.touched_digests || typeof sess.touched_digests !== "object") {
+      sess.touched_digests = {};
+    }
+    // Capture digests of any previously touched paths that were still pending on disk.
+    for (const prev of sess.touched_paths) {
+      if (!Object.hasOwn(sess.touched_digests, prev)) {
+        try {
+          const diskDigest = computeSingleFileDigest(familyRoot, prev);
+          if (diskDigest !== sess.baseline_digests[prev]) {
+            sess.touched_digests[prev] = diskDigest;
+          }
+        } catch {
+          // ignore unreadable path
+        }
+      }
+    }
     sess.touched_paths = [...new Set([...sess.touched_paths, ...rels])].sort();
+    for (const rel of rels) {
+      const predicted = predictEditDigest(familyRoot, rel, toolName, toolInput);
+      if (predicted) {
+        sess.touched_digests[rel] = predicted;
+      } else {
+        delete sess.touched_digests[rel];
+      }
+    }
     saveSession(familyRoot, sess);
   }
 }
@@ -4844,6 +4999,7 @@ function handleSessionStart(repoRoot, client) {
       sess.baseline_digests = digests;
       sess.baseline_created_at = utcNowIso();
       sess.touched_paths = [];
+      sess.touched_digests = {};
       sess.ran_shell_mutator = false;
       sess.last_approved_precommit_head = "";
       sess.stop_blocks = 0;
@@ -5027,6 +5183,7 @@ function refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigest
   sess.baseline_digests = currentDigests;
   sess.baseline_created_at = utcNowIso();
   sess.touched_paths = [];
+  sess.touched_digests = {};
   sess.ran_shell_mutator = false;
   sess.last_approved_precommit_head = "";
   sess.stop_blocks = 0;
@@ -5138,39 +5295,85 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
   } else {
     const others = loadActiveOtherSessions(targetRoot, sessionId);
     const accountableOthers = others.filter((o) => otherCanAccountForDelta(sess, o));
+    const selfTouchedSet = new Set(sess.touched_paths);
 
-    const otherTouched = new Set();
-    for (const other of accountableOthers) {
-      for (const p of other.touched_paths) otherTouched.add(p);
+    // Record exact digests for any paths this session touched so peer sessions can distinguish
+    // this session's written version from later edits to the same path.
+    if (!sess.touched_digests || typeof sess.touched_digests !== "object") {
+      sess.touched_digests = {};
     }
-    for (const p of sess.touched_paths) otherTouched.delete(p);
+    for (const p of sess.touched_paths) {
+      if (Object.hasOwn(currentDigests, p)) {
+        sess.touched_digests[p] = currentDigests[p];
+      }
+    }
+
+    // Peer exclusion is content-bound:
+    // - `peerMatchedPaths`: an accountable peer recorded `touched_digests[p] === currentDigests[p]`
+    //   (safe to exclude AND safe to absorb into baseline).
+    // - `peerPendingPaths`: an accountable peer tagged `p` in `PreToolUse` without full content
+    //   (e.g., `apply_patch` or a test stub before its own next hook), allowed ONLY when this
+    //   session did not touch `p` or run a shell mutator, and NEVER absorbed into `baseline_digests`!
+    // - If a peer recorded `touched_digests[p]` and `currentDigests[p]` DIFFERS, `p` is NOT excluded.
+    const peerMatchedPaths = new Set();
+    const peerPendingPaths = new Set();
+    for (const other of accountableOthers) {
+      const otherDigests =
+        other.touched_digests && typeof other.touched_digests === "object"
+          ? other.touched_digests
+          : {};
+      for (const p of other.touched_paths) {
+        if (selfTouchedSet.has(p)) continue;
+        if (Object.hasOwn(otherDigests, p)) {
+          if (otherDigests[p] === currentDigests[p]) {
+            peerMatchedPaths.add(p);
+          }
+        } else if (!sess.ran_shell_mutator) {
+          peerPendingPaths.add(p);
+        }
+      }
+    }
+    const isPeerExcluded = (p) => peerMatchedPaths.has(p) || peerPendingPaths.has(p);
 
     const isReadonlyVerifiedClient =
       sess.touched_paths.length === 0 &&
       !sess.ran_shell_mutator &&
       VERIFIED_EDIT_HOOK_CLIENTS.has(client);
 
+    let rawDelta = null;
     if (sess.has_baseline) {
       // Compare only currently dirty/deleted files against baseline_digests so
       // reverting a pre-existing dirty file back to HEAD is NOT treated as an unverified edit.
-      // Exclude only changes with explicit path-level attribution to another session so a peer
-      // shell mutator flag can never clear unowned/unhooked edits.
-      const rawDelta = new Set();
+      // Exclude only changes whose current digest matches an accountable peer's recorded version
+      // (or a pending peer write when this session is read-only).
+      rawDelta = new Set();
       for (const p of Object.keys(currentDigests)) {
         if (currentDigests[p] !== sess.baseline_digests[p]) rawDelta.add(p);
       }
-      effectiveDelta = new Set([...rawDelta].filter((p) => !otherTouched.has(p)));
+      effectiveDelta = new Set([...rawDelta].filter((p) => !isPeerExcluded(p)));
     } else if (isReadonlyVerifiedClient) {
       effectiveDelta = new Set();
     } else if (sess.ran_shell_mutator || !VERIFIED_EDIT_HOOK_CLIENTS.has(client)) {
-      effectiveDelta = new Set(Object.keys(currentDigests).filter((p) => !otherTouched.has(p)));
+      effectiveDelta = new Set(Object.keys(currentDigests).filter((p) => !isPeerExcluded(p)));
     } else {
       effectiveDelta = new Set(sess.touched_paths.filter((p) => Object.hasOwn(currentDigests, p)));
     }
 
     if (effectiveDelta.size === 0) {
       if (isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess)) {
-        refreshSessionBaseline(targetRoot, sess, client, headSha, currentDigests);
+        // Never advance `baseline_digests[p]` over an unattested pending peer edit whose digest
+        // has not been recorded by the peer.
+        const nextBaselineDigests = { ...currentDigests };
+        for (const p of peerPendingPaths) {
+          if (peerMatchedPaths.has(p)) continue;
+          if (rawDelta && !rawDelta.has(p)) continue;
+          if (Object.hasOwn(sess.baseline_digests, p)) {
+            nextBaselineDigests[p] = sess.baseline_digests[p];
+          } else {
+            delete nextBaselineDigests[p];
+          }
+        }
+        refreshSessionBaseline(targetRoot, sess, client, headSha, nextBaselineDigests);
         return { blocked: false, reason: "" };
       }
       if (payload[contKey] === false) {
@@ -5210,9 +5413,10 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
         sess.last_stop_signature = "";
       }
 
+      const headOk = isVerifiedOrApprovedHeadCommit(targetRoot, headSha, sess);
       let stampRes = verifyStamp(targetRoot, { snapshot });
       const evRes = verifyEvidenceDetailed(targetRoot, { snapshot });
-      if (stampRes.ok && evRes.ok) {
+      if (headOk && stampRes.ok && evRes.ok) {
         const post = computeTreeDigests(targetRoot);
         const postFp = fingerprintFromDigests(post.headSha, post.digests);
         if (post.headSha === headSha && postFp === currentFp) {
@@ -5256,6 +5460,14 @@ function evaluateStopForWorktree(targetRoot, { effectiveMode, client, sessionId,
         };
       }
 
+      if (!headOk) {
+        const baseShort = sess.baseline_head_sha ? sess.baseline_head_sha.slice(0, 12) : "UNBORN";
+        const headShort = headSha.slice(0, 12);
+        reasons.push(
+          `HEAD advanced from ${baseShort} to ${headShort} with an unverified commit ` +
+            "(missing approved pre-commit verification or matching Verified-by fp trailer)",
+        );
+      }
       if (!stampRes.ok) reasons.push(stampRes.reason);
       if (!evRes.ok && evRes.reason !== stampRes.reason) reasons.push(evRes.reason);
     }

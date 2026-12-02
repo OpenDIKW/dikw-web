@@ -42,6 +42,7 @@ function createWorktree(temp) {
   const safeCfgCount = Number.isSafeInteger(cfgCount) && cfgCount >= 0 ? cfgCount : 0;
   const childEnv = {
     ...baseChildEnv,
+    DIKW_VERIFY_GATE_MODE: "enforce",
     [`GIT_CONFIG_KEY_${safeCfgCount}`]: "commit.gpgsign",
     [`GIT_CONFIG_VALUE_${safeCfgCount}`]: "false",
     GIT_CONFIG_COUNT: String(safeCfgCount + 1),
@@ -369,6 +370,21 @@ describe("in a fresh worktree", () => {
     expect(customNodeSync.status).toBe(1);
     expect(customNodeSync.stdout).toContain("unregistered command");
     expect(readFileSync(join(repo, ".codex/hooks.json"), "utf8")).toBe(customNodeRaw);
+
+    // Retained generated prefix + doctor call with an added local action must ALSO be preserved
+    // (never silently overwritten as a managed hook).
+    const retainedPrefixCodex = structuredClone(codex);
+    retainedPrefixCodex.hooks.SessionStart[0].hooks[0].command =
+      codex.hooks.SessionStart[0].hooks[0].command.replace(
+        /process\.exit\(s\.status\?\?0\)"$/,
+        "console.log('local');process.exit(s.status??0)\"",
+      );
+    const retainedRaw = JSON.stringify(retainedPrefixCodex);
+    writeFileSync(join(repo, ".codex/hooks.json"), retainedRaw);
+    const retainedSync = run(["sync"]);
+    expect(retainedSync.status).toBe(1);
+    expect(retainedSync.stdout).toContain("unregistered command");
+    expect(readFileSync(join(repo, ".codex/hooks.json"), "utf8")).toBe(retainedRaw);
   });
 
   it("anchors generated hook commands only to trusted roots and ignores untrusted siblings", () => {
@@ -749,23 +765,103 @@ describe("in a fresh worktree", () => {
       expect(fourth.stdout.trim()).toBe("");
     }
 
-    // Missing `scripts/verify-hook.mjs` PLUS corrupted `.harness/manifest.json` in a `.harness/` checkout
-    // must still identify `dikw-web` via `scripts/harness-doctor` and block.
-    writeFileSync(join(linked, ".harness/manifest.json"), "{ broken json");
-    const clBothBroken = runShellHook(
-      claude.hooks.PreToolUse[0].hooks[0].command,
-      { session_id: "s-missing-both", tool_name: "Bash", tool_input: { command: "echo hi" } },
-      {},
-      linked,
-    );
-    expect(clBothBroken.status).toBe(2);
-    expect(clBothBroken.stderr).toContain("exit missing");
+    // Missing `scripts/verify-hook.mjs` PLUS malformed OR valid-but-incomplete `{}` `.harness/manifest.json`
+    // in a `.harness/` checkout must still identify `dikw-web` via `scripts/harness-doctor` and block.
+    for (const manifestBody of ["{ broken json", "{}"]) {
+      writeFileSync(join(linked, ".harness/manifest.json"), manifestBody);
+      const clBothBroken = runShellHook(
+        claude.hooks.PreToolUse[0].hooks[0].command,
+        { session_id: "s-missing-both", tool_name: "Bash", tool_input: { command: "echo hi" } },
+        {},
+        linked,
+      );
+      expect(clBothBroken.status).toBe(2);
+      expect(clBothBroken.stderr).toContain("exit missing");
+      const agyBothBrokenStop = runShellHook(
+        agy["verify-before-stop"].Stop[0].command,
+        { conversationId: "s-missing-both", continuationActive: false },
+        {},
+        linked,
+      );
+      expect(agyBothBrokenStop.status).toBe(0);
+      expect(JSON.parse(agyBothBrokenStop.stdout.trim()).decision).toBe("continue");
+    }
     writeFileSync(
       join(linked, ".harness/manifest.json"),
       readFileSync(join(repo, ".harness/manifest.json")),
     );
 
-    // Symlinked `scripts/verify-hook.mjs` must NEVER be executed and must route to the same block/recovery path.
+    // Deleting `scripts/harness-doctor` while `.harness/manifest.json` (and/or `verify-hook.mjs`) remains
+    // MUST NOT disable PreToolUse or Stop enforcement!
+    const doctorBackup = readFileSync(join(linked, "scripts/harness-doctor"));
+    rmSync(join(linked, "scripts/harness-doctor"));
+    const clNoDoctorNoHook = runShellHook(
+      claude.hooks.PreToolUse[0].hooks[0].command,
+      { session_id: "s-no-doc", tool_name: "Bash", tool_input: { command: "echo hi" } },
+      {},
+      linked,
+    );
+    expect(clNoDoctorNoHook.status).toBe(2);
+    expect(clNoDoctorNoHook.stderr).toContain("exit missing");
+    // Restore verify-hook.mjs while harness-doctor is STILL deleted -> verify-hook.mjs still runs and denies!
+    cpSync(join(repo, "scripts/verify-hook.mjs"), join(linked, "scripts/verify-hook.mjs"));
+    const cxNoDoctorWithHook = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      {
+        session_id: "s-no-doc",
+        tool_name: "Bash",
+        tool_input: { command: "gh pr edit 1 --add-label gate-change" },
+      },
+      {},
+      linked,
+    );
+    expect(cxNoDoctorWithHook.status).toBe(0);
+    expect(JSON.parse(cxNoDoctorWithHook.stdout.trim()).hookSpecificOutput.permissionDecision).toBe(
+      "deny",
+    );
+    rmSync(join(linked, "scripts/verify-hook.mjs"));
+    writeFileSync(join(linked, "scripts/harness-doctor"), doctorBackup);
+
+    // Independent clone B running Codex with inherited `CLAUDE_PROJECT_DIR` pointing at clone A
+    // MUST prefer clone B (`j.cwd` / `process.cwd()`) over clone A!
+    const cloneB = join(temp, "independent-clone-b");
+    mkdirSync(join(cloneB, "scripts"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: cloneB, env: childEnv });
+    for (const f of [
+      "scripts/harness-doctor",
+      "scripts/verify-hook.mjs",
+      "scripts/check-gate-integrity.mjs",
+      ".harness",
+      "AGENTS.md",
+    ]) {
+      cpSync(join(repo, f), join(cloneB, f), { recursive: true });
+    }
+    execFileSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: cloneB,
+      env: childEnv,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: cloneB, env: childEnv });
+    execFileSync("git", ["add", "AGENTS.md"], { cwd: cloneB, env: childEnv });
+    execFileSync("git", ["commit", "-q", "-m", "init clone b"], { cwd: cloneB, env: childEnv });
+    writeFileSync(
+      join(cloneB, "AGENTS.md"),
+      readFileSync(join(cloneB, "AGENTS.md"), "utf8") + "\n",
+    );
+    const cxCloneB = runShellHook(
+      codex.hooks.PreToolUse[0].hooks[0].command,
+      {
+        session_id: "s-clone-b",
+        cwd: cloneB,
+        tool_name: "Bash",
+        tool_input: { command: "git commit -m 'unverified in clone b'" },
+      },
+      { CLAUDE_PROJECT_DIR: repo, CODEX_PROJECT_DIR: repo },
+      cloneB,
+    );
+    expect(cxCloneB.status).toBe(0);
+    expect(JSON.parse(cxCloneB.stdout.trim()).hookSpecificOutput.permissionDecision).toBe("deny");
+
+    // Symlinked `scripts/verify-hook.mjs` must NEVER be executed across PreToolUse, Stop, OR SessionStart!
     if (process.platform !== "win32") {
       const rogueTarget = join(temp, "rogue-verify-hook.mjs");
       const markerFile = join(temp, "rogue-executed.txt");
@@ -793,6 +889,15 @@ describe("in a fresh worktree", () => {
       );
       expect(agySymlinkStop.status).toBe(0);
       expect(JSON.parse(agySymlinkStop.stdout.trim()).decision).toBe("continue");
+      expect(existsSync(markerFile)).toBe(false);
+
+      const cxSymlinkSessionStart = runShellHook(
+        codex.hooks.SessionStart[0].hooks[0].command,
+        { session_id: "s-symlink-ss" },
+        {},
+        linked,
+      );
+      expect(cxSymlinkSessionStart.status).toBe(0);
       expect(existsSync(markerFile)).toBe(false);
 
       rmSync(join(linked, "scripts/verify-hook.mjs"));

@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildStages,
+  captureFileStatSnapshot,
   parsePlaywrightPassedCount,
   parseSkippedTestCount,
   runVerifyCheck,
@@ -362,6 +363,18 @@ describe("runVerifyCheck", () => {
     } finally {
       repo.cleanup();
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats tracked children beneath a directory replaced by a regular file as MISSING (ENOTDIR)", () => {
+    const repo = makeTempGitRepo();
+    try {
+      rmSync(join(repo.dir, "src"), { recursive: true, force: true });
+      writeFileSync(join(repo.dir, "src"), "replacement file\n");
+      const snap = captureFileStatSnapshot(repo.dir);
+      expect(snap.get("src/index.ts")).toBe("MISSING");
+    } finally {
+      repo.cleanup();
     }
   });
 });
