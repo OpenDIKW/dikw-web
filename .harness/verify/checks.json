@@ -1,0 +1,129 @@
+{
+  "checks": [
+    {
+      "id": "secrets-and-redaction",
+      "when": ["**"],
+      "check": "Verify the diff, UI, logs, screenshots, and .verify/ artifacts contain no API keys, tokens, .env.core/.env.local values, or raw session credentials, and server errors emit only safeErrorParts allowlisted codes.",
+      "why": "Prevents leaking provider keys, OIDC secrets, or user Core tokens in commits, logs, or proof files."
+    },
+    {
+      "id": "test-and-gate-integrity",
+      "when": [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "tests/**",
+        "vite.config.ts",
+        "playwright.config.ts",
+        "scripts/check-bundle.mjs",
+        "package.json"
+      ],
+      "check": "Verify coverage thresholds (60/45/55/60), coverage include/exclude, bundle budgets, Playwright CI retries, scripts.verify prefix, and expect()/.skip counts are not weakened, and consoleGuard: false is used only on intentional error-path specs.",
+      "why": "Prevents false-green runs caused by silencing failing tests, widening excludes, or disabling browser console gates."
+    },
+    {
+      "id": "oidc-auth-and-roles",
+      "when": [
+        "packages/web-server/src/auth/**",
+        "packages/web-server/src/{web,agent}/http.ts",
+        "packages/web-server/src/agent/requestRouter.ts",
+        "packages/web-ui/src/auth/**",
+        "packages/web-client/src/types/auth.ts",
+        "server/auth/**",
+        "server/agent/{workbenchHandler,standalone*}.ts",
+        "src/Root.tsx"
+      ],
+      "check": "Verify /healthz-only shared router bypass vs workbench shell, fail-closed prod/non-loopback OIDC startup, coreProxy.ts CSP/nosniff/attachment + 502 core_auth_failed, bounded sliding TTL + single-flight refresh, per-request validateSession, requiredRole() matrix, oidc:<sub> isolation, and loadAuth() 404/HTML auth-off compatibility.",
+      "why": "Auth, role, or proxy header regressions silently expose gated routes, cross-user state, or same-origin asset XSS."
+    },
+    {
+      "id": "agent-sidecar-contracts",
+      "when": [
+        "packages/web-server/src/agent/**",
+        "packages/web-server/src/runtime/**",
+        "packages/web-client/src/agent/**",
+        "packages/web-client/src/types/agent.ts",
+        "server/agent/**",
+        "src/pages/{ChatPage,TracePage}.tsx"
+      ],
+      "check": "Verify frozen /agent/* and AgentStreamEvent wire contracts, workbench vs mbweb profile boundaries, auth-off dikw_client (anon:<id>) cookie scoping, origin-only coreUrl validation on message/confirm routes, session-accumulated right rail, and CompactedEvent history filtering.",
+      "why": "Breaking frozen /agent/* shapes or sharing a single demo bucket breaks external consumers and leaks sessions across browsers."
+    },
+    {
+      "id": "web-jobs-and-import",
+      "when": [
+        "packages/web-server/src/web/**",
+        "packages/web-client/src/{import,convert,translate}/**",
+        "src/pages/ImportPage.tsx",
+        "src/pages/import/**",
+        "src/state/import-pipeline.ts"
+      ],
+      "check": "Verify detached 202 { jobId, status: \"pending\" } /web/mineru/* and /web/translate/* wire shapes (16 live-job cap), Unicode-kebab + flat injected frontmatter (converter: mineru only when converted), non-empty committed ingest trigger, non-empty coreUrl resume guard, and BLOCK_SEP + Chinese-scoped repairBlocks (>=60 chars) + repinWikilinks.",
+      "why": "Malformed frontmatter, JSON batching on LaTeX, or cross-Core task polling corrupts imported documents and translations."
+    },
+    {
+      "id": "ui-reader-and-routes",
+      "when": [
+        "src/{App,Root,main}.{ts,tsx}",
+        "src/styles.css",
+        "src/{components,pages,state,utils,config,migrations,telemetry}/**",
+        "packages/web-ui/src/**",
+        "packages/web-ui/styles/**",
+        "public/**"
+      ],
+      "check": "For runtime UI edits, run dikw-web-verify-frontend in a real browser (light + dark modes, zero console.error/pageerror, saving >=2 screenshots under .verify/proof/<fp12>/), verifying #chat canonical routing, Markdown HTML/table sanitizer allowlists (single-line attribute-free non-nested sup/sub), Pixi #graph controls, and runtime public/config.json fallback (unit-test-only edits do not require browser screenshots).",
+      "why": "Mocked jsdom/e2e runs miss real CSS/theme contrast regressions, Pixi canvas rendering issues, and sanitizer edge cases."
+    },
+    {
+      "id": "core-contract-sync",
+      "when": [
+        "packages/web-client/src/core/**",
+        "packages/web-client/src/types/index.ts",
+        "packages/web-server/src/agent/{tools,adkTools,http,requestRouter}.ts",
+        "packages/web-server/src/auth/{coreProxy,roles}.ts",
+        "packages/web-server/src/runtime/profile.ts",
+        "packages/web-ui/src/reader/markdown-runtime.ts",
+        "src/pages/{GraphPage,OverviewPage,WikiPage,WisdomPage}.tsx",
+        "src/utils/links.ts",
+        "docs/core-contract.md",
+        "scripts/smoke-core.mjs",
+        "scripts/live-core/**",
+        "tests/e2e/fixtures.ts",
+        "tests/e2e/mockApi.ts",
+        "tests/e2e/fixtures/**",
+        "tests/fixtures/**"
+      ],
+      "check": "Keep docs/core-contract.md, scripts/smoke-core.mjs, and mocked e2e fixtures in lockstep; when consumed /v1 request/response shapes change, run dikw-web-smoke-core (npm run smoke:core or live:verify) against a live dikw-core.",
+      "why": "Playwright e2e mocks /v1 completely and cannot detect schema drift against a real dikw-core server."
+    },
+    {
+      "id": "shared-packages-and-deps",
+      "when": [
+        "package.json",
+        "package-lock.json",
+        "packages/*/package.json",
+        "packages/*/src/**",
+        "scripts/*{shared,package,registry}*.mjs",
+        ".npmrc",
+        "Dockerfile"
+      ],
+      "check": "Verify .npmrc ignore-scripts=true remains intact, @opendikw/web-* packages are consumed only via public subpath exports, npm run build:packages and npm run verify:packages pass in independent consumers, and npm audit --audit-level=high --omit=dev reports 0 high/critical vulnerabilities.",
+      "why": "Direct src/ imports or unverified lockfile changes break published tarballs, Docker slim builds, or CI dependency audits."
+    },
+    {
+      "id": "docs-and-harness-sync",
+      "when": [
+        "AGENTS.md",
+        "README.md",
+        "packages/*/README.md",
+        "docs/**",
+        ".harness/**",
+        "scripts/harness-doctor",
+        ".agents/**",
+        ".claude/**",
+        ".codex/**"
+      ],
+      "check": "Run node scripts/harness-doctor check to confirm all three client adapters match .harness/, verify Markdown on disk stays English-only, and grep the whole repo for stale paths or identifiers after any rename or removal.",
+      "why": "Prevents adapter drift across Claude, Codex, and Antigravity and eliminates broken rule/skill references."
+    }
+  ]
+}

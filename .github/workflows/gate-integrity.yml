@@ -1,0 +1,61 @@
+name: Gate integrity
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: gate-integrity-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  gate-integrity:
+    # Reward-hacking gate: fails a PR that weakens the verification ITSELF — lowers a
+    # coverage threshold or shrinks coverage.include (vite.config.ts), drops a step
+    # from scripts.verify (package.json), raises a bundle budget (check-bundle.mjs),
+    # raises e2e retries (playwright.config.ts), deletes/disables a test or strips its
+    # assertions, weakens .harness/verify/checks.json, omits Verified-by commit trailers,
+    # or edits the gate/CI machinery. Always runs the gate script extracted from the PR
+    # BASE commit so a PR cannot edit check-gate-integrity.mjs to bypass its own self-guard.
+    # Isolated from ci.yml so adding/removing labels re-evaluates this ~3s check without
+    # cancelling or re-running the full CI verify suite.
+    name: Gate integrity (no reward-hacking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history so `<base>...HEAD` can resolve the merge base.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Check gate integrity (from base branch)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GATE_BASE_REF: ${{ github.event.pull_request.base.sha }}
+          GATE_CHECK_TRAILERS: "true"
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        run: |
+          live_labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --paginate --jq '.[].name')"
+          if printf '%s\n' "$live_labels" | grep -Fxq "gate-change"; then
+            export GATE_HAS_OVERRIDE="true"
+          else
+            export GATE_HAS_OVERRIDE="false"
+          fi
+          base_script="$(mktemp "${RUNNER_TEMP:-/tmp}/check-gate-integrity.XXXXXX.mjs")"
+          trap 'rm -f "$base_script"' EXIT
+          git show "${GATE_BASE_REF}:scripts/check-gate-integrity.mjs" > "$base_script"
+          node "$base_script"

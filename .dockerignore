@@ -15,5 +15,7 @@ test-results
 coverage
 *.log
 .tmp
+.verify
+.loop-log.jsonl
 .DS_Store
 Thumbs.db

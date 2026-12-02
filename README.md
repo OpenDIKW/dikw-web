@@ -149,7 +149,7 @@ The `/web/*` family is **job + poll**: `convert` / `translate` `submit`
 returns a job id immediately, then the browser polls `…/jobs/<id>` and
 fetches `…/jobs/<id>/result` (with `…/cancel` to abort); `…/health`
 endpoints drive Import's format degradation and gate the Base reader's
-AI 翻译 entry. See `harness/rules/web-jobs.md` for the full wire shapes.
+AI 翻译 entry. See `.harness/rules/web-jobs.md` for the full wire shapes.
 
 Two source trees share a single sidecar process (mounted into the Vite
 dev server as middleware, and into `dist-server/standalone.mjs` for prod):
@@ -357,7 +357,7 @@ The workflow checks open issues and issues created since activation. To enable i
 - [`docs/shared-packages.md`](docs/shared-packages.md) — public exports, verified artifacts, candidate/stable releases and npm trusted publishing.
 
 - `AGENTS.md` — contributor instructions and the new-session compatibility check.
-- `harness/` — canonical delivery skills, path-scoped rules, agent roles and hooks for Claude Code, Codex and Antigravity.
+- `.harness/` — canonical delivery skills, path-scoped rules, agent roles, verification checks, and hooks for Claude Code, Codex and Antigravity.
 - `docs/deployment.md` — production deploy (Docker, env vars, networking,
   the opt-in OIDC auth mode + reverse-proxy recipe).
 - `docs/core-contract.md` — the `dikw-core` HTTP subset this app
