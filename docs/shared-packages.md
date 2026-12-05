@@ -187,7 +187,7 @@ repeat review/verification. A dist-tag is not a substitute for that validation.
 Update all three dependencies together and keep their delivered versions exact:
 
 ```sh
-npm pkg set "overrides.dompurify=^3.4.17"
+npm pkg set "overrides.dompurify=^3.5.0"
 npm install --ignore-scripts --save-exact @opendikw/web-client@0.1.7 @opendikw/web-ui@0.1.7 @opendikw/web-server@0.1.7
 npm update dompurify zod --ignore-scripts
 npm dedupe --ignore-scripts
@@ -201,7 +201,7 @@ An existing lockfile can retain ADK's compatible-range core dependency at an
 older version while the upgraded server and SQLite driver resolve to 7.2.5. Check the
 actual ADK dependency tree after deduplication and the fresh strict install;
 core, SQLite and SQL must all resolve to 7.2.5 before accepting this patch.
-DOMPurify must resolve to at least 3.4.17 and Zod to at least 4.6.6. Keep the
+DOMPurify must resolve to at least 3.5.0 and Zod to at least 4.6.6. Keep the
 existing override policy otherwise unchanged; a fresh strict install and audit
 must pass before deployment.
 Review and commit the exact registry manifest and regenerated lockfile together.
