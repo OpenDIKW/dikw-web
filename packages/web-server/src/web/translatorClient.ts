@@ -188,6 +188,8 @@ export class TranslatorClient {
           apiKey: opts.apiKey,
           // The app's endpoint-gated undici instrumentation owns outbound tracing.
           openTelemetry: false,
+          // Provider error bodies can contain sensitive data.
+          logLevel: "off",
           defaultHeaders: {
             "X-Api-Key": opts.apiKey,
             Authorization: null,
