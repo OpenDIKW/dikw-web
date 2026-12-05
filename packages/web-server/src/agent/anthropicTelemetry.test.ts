@@ -18,6 +18,7 @@ const API_KEY = "fixture-only-key";
 const ENDPOINT_ENVS = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"];
 const ENV_NAMES = [
   ...ENDPOINT_ENVS,
+  "ANTHROPIC_LOG",
   "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS",
   "ANTHROPIC_OPEN_TELEMETRY",
   "ANTHROPIC_OPEN_TELEMETRY_PROPAGATION",
@@ -144,6 +145,28 @@ async function callClient(name: "agent" | "translator"): Promise<void> {
 }
 
 describe.each(["agent", "translator"] as const)("%s Anthropic telemetry policy", (name) => {
+  it("keeps provider requests and errors out of SDK debug logs", async () => {
+    process.env.ANTHROPIC_LOG = "debug";
+    server.removeAllListeners("request");
+    server.on("request", (_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: { type: "authentication_error", message: "fixture rejection" },
+        }),
+      );
+    });
+
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+    try {
+      await expect(callClient(name)).rejects.toThrow(/fixture rejection/);
+      expect(debug.mock.calls.length).toBe(0);
+    } finally {
+      debug.mockRestore();
+    }
+  });
+
   it.each(["off", "on", "content"] as const)(
     "preserves endpoint-gated metadata-only tracing: %s",
     async (mode) => {
