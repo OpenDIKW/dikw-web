@@ -41,11 +41,13 @@ function inspectTree(path: string): void {
 
 interface SourceMapPaths {
   sourceRoot?: string;
-  sources?: string[];
+  sources?: (string | null)[];
   sections?: { map: SourceMapPaths }[];
 }
 function inspectMap(map: SourceMapPaths): void {
-  for (const source of map.sources ?? []) assertPublicPath(`${map.sourceRoot ?? ""}/${source}`);
+  for (const source of map.sources ?? []) {
+    if (source !== null) assertPublicPath(`${map.sourceRoot ?? ""}/${source}`);
+  }
   for (const section of map.sections ?? []) inspectMap(section.map);
 }
 

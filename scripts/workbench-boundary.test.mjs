@@ -46,7 +46,7 @@ it("rejects business assets copied to the public directory", async () => {
   writeFileSync(join(root, "public/mbweb/demo.html"), "<h1>private</h1>");
   await expect(compile(root)).rejects.toThrow(/MB business/);
 });
-it("rejects a sourcemap exposing business source paths", async () => {
+it("rejects a business source path even after a null sourcemap entry", async () => {
   const root = fixture();
   await expect(
     compile(root, [
@@ -56,12 +56,12 @@ it("rejects a sourcemap exposing business source paths", async () => {
           this.emitFile({
             type: "asset",
             fileName: "injected.js.map",
-            source: JSON.stringify({ sources: ["../src/mb/MbApp.tsx"] }),
+            source: JSON.stringify({ sourceRoot: "../src/mb", sources: [null, "MbApp.tsx"] }),
           });
         },
       },
     ]),
-  ).rejects.toThrow(/MB business/);
+  ).rejects.toThrow("MB business code must remain in the private application: ../src/mb/MbApp.tsx");
 });
 it("rejects a neutral-named public sourcemap that would copy business source into dist", async () => {
   const root = fixture();
