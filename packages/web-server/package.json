@@ -51,7 +51,7 @@
     "@opentelemetry/sdk-trace-base": "2.8.0",
     "@opentelemetry/sdk-trace-node": "2.8.0",
     "@opentelemetry/semantic-conventions": "1.45.0",
-    "openid-client": "6.8.8",
+    "openid-client": "6.9.1",
     "undici": "8.14.0",
     "@opendikw/web-client": "0.1.9-rc.3"
   },
