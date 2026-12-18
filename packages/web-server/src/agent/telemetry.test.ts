@@ -1,12 +1,16 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Mock ADK so the test never loads the heavy runtime (native sqlite3 etc.) and
-// we can assert exactly how initAgentTelemetry wires the provider.
-const { maybeSetOtelProviders } = vi.hoisted(() => ({
-  maybeSetOtelProviders: vi.fn(),
-}));
-vi.mock("@google/adk", () => ({ maybeSetOtelProviders }));
+const { NodeSDK, start } = vi.hoisted(() => {
+  const start = vi.fn();
+  return {
+    start,
+    NodeSDK: vi.fn(function (_config: import("@opentelemetry/sdk-node").NodeSDKConfiguration) {
+      return { start };
+    }),
+  };
+});
+vi.mock("@opentelemetry/sdk-node", () => ({ NodeSDK }));
 
 const ORIGINAL_SERVICE_NAME = process.env.OTEL_SERVICE_NAME;
 
@@ -14,11 +18,15 @@ beforeEach(() => {
   // telemetry.ts guards registration with a module-level flag; reset the module
   // graph so each test exercises a fresh init.
   vi.resetModules();
-  maybeSetOtelProviders.mockClear();
+  vi.clearAllMocks();
+  for (const signal of ["", "TRACES_", "METRICS_", "LOGS_"]) {
+    vi.stubEnv(`OTEL_EXPORTER_OTLP_${signal}ENDPOINT`, undefined);
+  }
   delete process.env.OTEL_SERVICE_NAME;
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (ORIGINAL_SERVICE_NAME === undefined) {
     delete process.env.OTEL_SERVICE_NAME;
   } else {
@@ -69,11 +77,42 @@ describe("initAgentTelemetry", () => {
     const store = initAgentTelemetry();
     expect(store).toBeInstanceOf(SpanStore);
 
-    expect(maybeSetOtelProviders).toHaveBeenCalledTimes(1);
-    const [hooks, resource] = maybeSetOtelProviders.mock.calls[0];
-    expect(hooks[0].spanProcessors).toHaveLength(1);
-    expect(hooks[0].spanProcessors[0]).toBeInstanceOf(DikwSpanProcessor);
+    expect(NodeSDK).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(1);
+    const { spanProcessors, resource, metricReaders, logRecordProcessors, autoDetectResources } =
+      NodeSDK.mock.calls[0][0];
+    expect(autoDetectResources).toBe(false);
+    expect(metricReaders).toEqual([]);
+    expect(logRecordProcessors).toEqual([]);
+    expect(spanProcessors).toHaveLength(1);
+    expect(spanProcessors?.[0]).toBeInstanceOf(DikwSpanProcessor);
     expect(resource.attributes["service.name"]).toBe("dikw-web");
+  });
+
+  it("keeps all exporters off for blank endpoints", async () => {
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "  ");
+    vi.stubEnv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "  ");
+    const { initAgentTelemetry } = await import("./telemetry.js");
+    initAgentTelemetry();
+    const [config] = NodeSDK.mock.calls[0];
+    expect(config.spanProcessors).toHaveLength(1);
+    expect(config.metricReaders).toEqual([]);
+    expect(config.logRecordProcessors).toEqual([]);
+  });
+
+  it.each([
+    ["OTEL_EXPORTER_OTLP_ENDPOINT", 2, 1, 1],
+    ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", 2, 0, 0],
+    ["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", 1, 1, 0],
+    ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", 1, 0, 1],
+  ] as const)("enables only the signals configured by %s", async (key, spans, metrics, logs) => {
+    vi.stubEnv(key, "http://localhost:4318");
+    const { initAgentTelemetry } = await import("./telemetry.js");
+    initAgentTelemetry();
+    const [config] = NodeSDK.mock.calls[0];
+    expect(config.spanProcessors).toHaveLength(spans);
+    expect(config.metricReaders).toHaveLength(metrics);
+    expect(config.logRecordProcessors).toHaveLength(logs);
   });
 
   it("is idempotent: registers once and returns the same shared store", async () => {
@@ -83,7 +122,8 @@ describe("initAgentTelemetry", () => {
     const second = initAgentTelemetry();
     const third = initAgentTelemetry();
 
-    expect(maybeSetOtelProviders).toHaveBeenCalledTimes(1);
+    expect(NodeSDK).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(1);
     // Same instance every time — agent + web entry points share one store.
     expect(second).toBe(first);
     expect(third).toBe(first);

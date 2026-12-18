@@ -7,8 +7,8 @@ import {
   AlwaysOnSampler,
   InMemorySpanExporter,
   SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+} from "@opentelemetry/sdk-trace";
+import { registerTestTracer } from "../../test/tracing.js";
 import { MiniMaxLlm } from "./minimaxLlm.js";
 import { TranslatorClient } from "../web/translatorClient.js";
 
@@ -36,7 +36,7 @@ let requests: Array<{
   body: string;
 }>;
 let exporter: InMemorySpanExporter;
-let provider: NodeTracerProvider;
+let provider: ReturnType<typeof registerTestTracer>;
 let disable: (() => void) | undefined;
 let originalEnv: Array<string | undefined>;
 
@@ -95,11 +95,10 @@ beforeEach(async () => {
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   exporter = new InMemorySpanExporter();
   // The app registers an ADK tracer even without an OTLP endpoint for #trace.
-  provider = new NodeTracerProvider({
+  provider = registerTestTracer({
     sampler: new AlwaysOnSampler(),
-    spanProcessors: [new SimpleSpanProcessor(exporter)],
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
   });
-  provider.register();
 });
 
 afterEach(async () => {

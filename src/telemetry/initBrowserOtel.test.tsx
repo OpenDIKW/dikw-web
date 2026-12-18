@@ -6,14 +6,16 @@ import { redactBrowserUrl } from "./initBrowserOtel";
 // every module so the test asserts the init wiring without loading the real SDK.
 // vi.hoisted keeps the mock fns reachable from the hoisted vi.mock factories.
 const mocks = vi.hoisted(() => {
-  const register = vi.fn();
+  const enable = vi.fn();
   return {
-    register,
-    // Regular function (not arrow) so `new WebTracerProvider()` returns this
-    // object as the instance — an arrow's returned object is dropped by `new`.
-    WebTracerProvider: vi.fn(function () {
-      return { register };
+    enable,
+    setGlobalTracerProvider: vi.fn(),
+    setGlobalContextManager: vi.fn(),
+    setGlobalPropagator: vi.fn(),
+    StackContextManager: vi.fn(function () {
+      return { enable };
     }),
+    TracerProvider: vi.fn(),
     BatchSpanProcessor: vi.fn(),
     OTLPTraceExporter: vi.fn(),
     resourceFromAttributes: vi.fn((attrs: unknown) => ({ attrs })),
@@ -23,8 +25,19 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("@opentelemetry/sdk-trace-web", () => ({
-  WebTracerProvider: mocks.WebTracerProvider,
+vi.mock("@opentelemetry/api", () => ({
+  context: { setGlobalContextManager: mocks.setGlobalContextManager },
+  propagation: { setGlobalPropagator: mocks.setGlobalPropagator },
+  trace: { setGlobalTracerProvider: mocks.setGlobalTracerProvider },
+}));
+vi.mock("@opentelemetry/core", () => ({
+  CompositePropagator: vi.fn(),
+  W3CTraceContextPropagator: vi.fn(),
+  W3CBaggagePropagator: vi.fn(),
+}));
+vi.mock("@opentelemetry/sdk-trace", () => ({
+  StackContextManager: mocks.StackContextManager,
+  TracerProvider: mocks.TracerProvider,
   BatchSpanProcessor: mocks.BatchSpanProcessor,
 }));
 vi.mock("@opentelemetry/exporter-trace-otlp-http", () => ({
@@ -60,11 +73,11 @@ describe("initBrowserOtel", () => {
   it("does nothing when telemetry is not configured", async () => {
     const initBrowserOtel = await freshInit();
     await initBrowserOtel(null);
-    expect(mocks.WebTracerProvider).not.toHaveBeenCalled();
+    expect(mocks.TracerProvider).not.toHaveBeenCalled();
     expect(mocks.registerInstrumentations).not.toHaveBeenCalled();
   });
 
-  it("initializes a WebTracerProvider with the dikw-web-browser resource", async () => {
+  it("initializes a TracerProvider with the dikw-web-browser resource", async () => {
     const initBrowserOtel = await freshInit();
     await initBrowserOtel({ endpoint: "https://c.example/v1/traces", headers: { "x-key": "v" } });
 
@@ -75,10 +88,19 @@ describe("initBrowserOtel", () => {
       url: "https://c.example/v1/traces",
       headers: { "x-key": "v" },
     });
-    expect(mocks.WebTracerProvider).toHaveBeenCalledTimes(1);
-    // Registered with the default (StackContextManager) — no contextManager arg.
-    expect(mocks.register).toHaveBeenCalledTimes(1);
-    expect(mocks.register.mock.calls[0]).toHaveLength(0);
+    expect(mocks.TracerProvider).toHaveBeenCalledTimes(1);
+    expect(mocks.setGlobalTracerProvider).toHaveBeenCalledTimes(1);
+    expect(mocks.setGlobalTracerProvider).toHaveBeenCalledWith(
+      mocks.TracerProvider.mock.instances[0],
+    );
+    expect(mocks.StackContextManager).toHaveBeenCalledTimes(1);
+    expect(mocks.StackContextManager.mock.calls[0]).toHaveLength(0);
+    expect(mocks.enable).toHaveBeenCalledTimes(1);
+    expect(mocks.setGlobalContextManager).toHaveBeenCalledTimes(1);
+    expect(mocks.setGlobalPropagator).toHaveBeenCalledTimes(1);
+    expect(mocks.BatchSpanProcessor).toHaveBeenCalledWith({
+      exporter: mocks.OTLPTraceExporter.mock.instances[0],
+    });
   });
 
   it("registers document-load and fetch instrumentations only", async () => {
@@ -100,7 +122,7 @@ describe("initBrowserOtel", () => {
     const initBrowserOtel = await freshInit();
     await initBrowserOtel({ endpoint: "https://c/v1/traces" });
 
-    const config = (mocks.WebTracerProvider.mock.calls[0] as unknown[])[0] as {
+    const config = (mocks.TracerProvider.mock.calls[0] as unknown[])[0] as {
       spanProcessors: Array<{ onEnding?: (span: unknown) => void }>;
     };
     // The redacting processor plus the (mocked) BatchSpanProcessor.
@@ -131,11 +153,11 @@ describe("initBrowserOtel", () => {
     const initBrowserOtel = await freshInit();
     await initBrowserOtel({ endpoint: "https://c/v1/traces" });
     await initBrowserOtel({ endpoint: "https://c/v1/traces" });
-    expect(mocks.WebTracerProvider).toHaveBeenCalledTimes(1);
+    expect(mocks.TracerProvider).toHaveBeenCalledTimes(1);
   });
 
   it("never throws if SDK initialization fails", async () => {
-    mocks.WebTracerProvider.mockImplementationOnce(() => {
+    mocks.TracerProvider.mockImplementationOnce(() => {
       throw new Error("boom");
     });
     const initBrowserOtel = await freshInit();

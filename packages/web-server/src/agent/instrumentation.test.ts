@@ -2,9 +2,9 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { context, SpanKind, trace } from "@opentelemetry/api";
-import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { context, propagation, SpanKind, trace } from "@opentelemetry/api";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
+import { registerTestTracer } from "../../test/tracing.js";
 import { Agent } from "undici";
 
 const ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT";
@@ -16,7 +16,7 @@ let server: Server;
 let baseUrl: string;
 let seenTraceparent: string | undefined;
 let exporter: InMemorySpanExporter;
-let provider: NodeTracerProvider;
+let provider: ReturnType<typeof registerTestTracer>;
 let disable: (() => void) | undefined;
 const originalEndpoints = ENDPOINT_ENVS.map((name) => process.env[name]);
 
@@ -35,8 +35,7 @@ beforeEach(async () => {
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   exporter = new InMemorySpanExporter();
-  provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
-  provider.register();
+  provider = registerTestTracer({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
 });
 
 afterEach(async () => {
@@ -45,6 +44,7 @@ afterEach(async () => {
   await provider.shutdown();
   trace.disable();
   context.disable();
+  propagation.disable();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   ENDPOINT_ENVS.forEach((name, i) => {
     const original = originalEndpoints[i];
@@ -69,6 +69,13 @@ describe("registerOutboundInstrumentation", () => {
     const res = await fetch(baseUrl);
     await res.text();
     expect(clientSpans()).toHaveLength(0);
+  });
+
+  it("does not patch outbound requests for blank endpoints", async () => {
+    for (const name of ENDPOINT_ENVS) process.env[name] = "  ";
+    const { registerOutboundInstrumentation } = await import("./instrumentation.js");
+    disable = registerOutboundInstrumentation();
+    expect(disable).toBeUndefined();
   });
 
   it("emits a CLIENT span for an outbound fetch when an endpoint is configured", async () => {

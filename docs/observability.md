@@ -48,11 +48,11 @@ docker compose -f docker-compose.observability.yml --profile app up
 
 ## Environment reference
 
-All standard `OTEL_*` variables are honored by ADK's exporters; dikw-web adds none of
-its own for export. **Export them into the process environment** — inline
+The sidecar configures the OpenTelemetry Node SDK with OTLP/HTTP exporters.
+Each exporter is enabled only by its endpoint or the shared endpoint. **Export them into the process environment** — inline
 (`OTEL_EXPORTER_OTLP_ENDPOINT=… npm.cmd start`), a shell `export`, or the container's
 `environment:` block. They are **not** read from `.env.local`: the sidecar parses that
-file only for its own `DIKW_*` keys, while ADK reads `OTEL_*` straight from `process.env`.
+file only for its own `DIKW_*` keys, while the SDK reads `OTEL_*` straight from `process.env`.
 
 | Variable | Effect |
 |----------|--------|
@@ -66,11 +66,10 @@ file only for its own `DIKW_*` keys, while ADK reads `OTEL_*` straight from `pro
 
 ### Sampling is env-only
 
-Sampling is driven entirely by `OTEL_TRACES_SAMPLER` / `_ARG`, which ADK's
-`NodeTracerProvider` reads from the environment. A **custom `Sampler` class is not
-supported** — the app does not construct its own SDK, it injects processors into
-ADK's. Use the env samplers (`always_on`, `always_off`, `traceidratio`,
-`parentbased_*`) for any sampling policy.
+The Node SDK reads `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`
+at startup. The sidecar exposes the SDK's environment samplers
+(`always_on`, `always_off`, `traceidratio`, `parentbased_*`) and has no
+configuration option for a custom sampler class.
 
 ## Metric catalog
 

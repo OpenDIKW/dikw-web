@@ -1,8 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { context, trace } from "@opentelemetry/api";
-import { logs, SeverityNumber } from "@opentelemetry/api-logs";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { context, logs, propagation, SeverityNumber, trace } from "@opentelemetry/api";
+import { registerTestTracer } from "../../test/tracing.js";
 import { LoggerProvider, type ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import { createLogger } from "./logger.js";
 
@@ -27,6 +26,7 @@ afterEach(() => {
   writeSpy.mockRestore();
   trace.disable();
   context.disable();
+  propagation.disable();
   logs.disable();
 });
 
@@ -145,8 +145,7 @@ describe("createLogger", () => {
     log.info("no-span");
     expect(lastJson().trace_id).toBeUndefined();
 
-    const provider = new NodeTracerProvider();
-    provider.register();
+    registerTestTracer();
     const span = trace.getTracer("t").startSpan("s");
     context.with(trace.setSpan(context.active(), span), () => {
       log.info("in-span");
@@ -178,8 +177,7 @@ describe("createLogger", () => {
     const loggerProvider = new LoggerProvider({ processors: [processor] });
     logs.setGlobalLoggerProvider(loggerProvider);
 
-    const tracerProvider = new NodeTracerProvider();
-    tracerProvider.register();
+    registerTestTracer();
     const span = trace.getTracer("t").startSpan("s");
     context.with(trace.setSpan(context.active(), span), () => {
       createLogger("svc").error("db down", {

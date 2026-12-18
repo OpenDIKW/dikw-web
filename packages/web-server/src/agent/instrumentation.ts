@@ -7,14 +7,22 @@
 // export, so we do NOT patch — outbound behavior stays byte-identical to before.
 // Import + call this as early as possible in the standalone boot (before the first
 // fetch). The instrumentation resolves its tracer lazily from the global provider,
-// so it works even though ADK registers that provider later in boot.
+// so it works even though initAgentTelemetry registers that provider later in boot.
 
 import type { Attributes } from "@opentelemetry/api";
+import { getStringFromEnv } from "@opentelemetry/core";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
 import { UndiciInstrumentation } from "@opentelemetry/instrumentation-undici";
 import { ATTR_URL_FULL, ATTR_URL_QUERY } from "@opentelemetry/semantic-conventions";
 
 let registered = false;
+
+export function exportEnabled(signal: "TRACES" | "METRICS" | "LOGS"): boolean {
+  return Boolean(
+    getStringFromEnv("OTEL_EXPORTER_OTLP_ENDPOINT") ||
+    getStringFromEnv(`OTEL_EXPORTER_OTLP_${signal}_ENDPOINT`),
+  );
+}
 
 // Drop the query string from outbound CLIENT spans. MinerU's upload/result URLs
 // (and presigned URLs in general) carry a bearer credential in the query, and the
@@ -41,13 +49,7 @@ function redactUrlQuery(request: { origin?: string; path?: string }): Attributes
  * registerInstrumentations (used by tests); undefined when not registered.
  */
 export function registerOutboundInstrumentation(): (() => void) | undefined {
-  if (registered) {
-    return undefined;
-  }
-  const tracesEnabled = Boolean(
-    process.env.OTEL_EXPORTER_OTLP_ENDPOINT || process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
-  );
-  if (!tracesEnabled) {
+  if (registered || !exportEnabled("TRACES")) {
     return undefined;
   }
   registered = true;

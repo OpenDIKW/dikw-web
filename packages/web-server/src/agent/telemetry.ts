@@ -1,29 +1,21 @@
-import { maybeSetOtelProviders } from "@google/adk";
+import { createRequire } from "node:module";
+import { trace } from "@opentelemetry/api";
+import { getNumberFromEnv } from "@opentelemetry/core";
+import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
+import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
+import { BatchLogRecordProcessor } from "@opentelemetry/sdk-logs";
+import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { BatchSpanProcessor, type SpanProcessor } from "@opentelemetry/sdk-trace";
 import { DikwSpanProcessor } from "./dikwSpanProcessor.js";
+import { exportEnabled } from "./instrumentation.js";
 import { SpanStore } from "./spanStore.js";
 import { buildDikwResource } from "./telemetryResource.js";
 
-// One process-global SpanStore + provider registration, shared by every entry
-// point. maybeSetOtelProviders sets a process-global NodeTracerProvider and
-// no-ops a second registration, so the store must be owned here: whichever
-// handler is created first (e.g. a /web request before any /agent request in
-// the dev server) registers the provider, and the agent handler serves #trace
-// spans from this same instance.
+// The agent and web handlers must share the same process-global provider and store.
 let sharedStore: SpanStore | null = null;
 
-/**
- * Registers the DikwSpanProcessor (+ the dikw-web Resource) into ADK's OTel
- * setup and returns the process-global in-memory SpanStore the #trace UI reads.
- * Idempotent: the provider is registered once; later calls return the same
- * store.
- *
- * The Resource is passed as the 2nd arg so ADK merges our span processor with
- * its own env-gated OTLP exporters (active only when OTEL_EXPORTER_OTLP_ENDPOINT
- * / *_TRACES_ENDPOINT is set) — any OTLP-exported span then carries our
- * service.name/version/instance.id. With no endpoint env this is a no-op for
- * export: only the in-memory SpanStore (the #trace UI) is fed, exactly as
- * before.
- */
 export function initAgentTelemetry(appId = "dikw-web"): SpanStore {
   // ADK captures full LLM request/response + tool I/O into span attributes by
   // default (ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS defaults to "true"). The
@@ -37,10 +29,43 @@ export function initAgentTelemetry(appId = "dikw-web"): SpanStore {
     return sharedStore;
   }
   const store = new SpanStore();
-  maybeSetOtelProviders(
-    [{ spanProcessors: [new DikwSpanProcessor(store)] }],
-    buildDikwResource(appId),
-  );
+  const spanProcessors: SpanProcessor[] = [new DikwSpanProcessor(store)];
+  if (exportEnabled("TRACES")) {
+    // SDK 3 processors no longer read the batching environment variables themselves.
+    spanProcessors.push(
+      new BatchSpanProcessor({
+        exporter: new OTLPTraceExporter(),
+        maxQueueSize: getNumberFromEnv("OTEL_BSP_MAX_QUEUE_SIZE"),
+        maxExportBatchSize: getNumberFromEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"),
+        scheduledDelayMillis: getNumberFromEnv("OTEL_BSP_SCHEDULE_DELAY"),
+        exportTimeoutMillis: getNumberFromEnv("OTEL_BSP_EXPORT_TIMEOUT"),
+      }),
+    );
+  }
+
+  // ADK 2.x caches a tracer from its own API 1.9 at import time. Capture that
+  // proxy before API 1.10 registers the global provider, then connect the
+  // already-created tracer to the same provider as new tracers.
+  const adkRequire = createRequire(import.meta.resolve("@google/adk"));
+  const adkApi: typeof import("@opentelemetry/api") = adkRequire("@opentelemetry/api");
+  const adkProvider = adkApi.trace.getTracerProvider();
+
+  // Explicit empty lists prevent NodeSDK's default localhost OTLP exports.
+  new NodeSDK({
+    resource: buildDikwResource(appId),
+    autoDetectResources: false,
+    spanProcessors,
+    metricReaders: exportEnabled("METRICS")
+      ? [new PeriodicExportingMetricReader({ exporter: new OTLPMetricExporter() })]
+      : [],
+    logRecordProcessors: exportEnabled("LOGS")
+      ? [new BatchLogRecordProcessor({ exporter: new OTLPLogExporter() })]
+      : [],
+  }).start();
+  const provider = trace.getTracerProvider();
+  if (adkProvider !== provider && adkProvider instanceof adkApi.ProxyTracerProvider) {
+    adkProvider.setDelegate(provider);
+  }
   sharedStore = store;
   return store;
 }

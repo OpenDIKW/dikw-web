@@ -2,27 +2,24 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { context, propagation, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
-import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
+import { registerTestTracer } from "../../test/tracing.js";
 import { DikwSpanProcessor } from "../agent/dikwSpanProcessor.js";
 import { SpanStore } from "../agent/spanStore.js";
 import { serverRoute, withServerSpan } from "./withServerSpan.js";
 
 let exporter: InMemorySpanExporter;
 let store: SpanStore;
-let provider: NodeTracerProvider;
+let provider: ReturnType<typeof registerTestTracer>;
 
 beforeEach(() => {
   exporter = new InMemorySpanExporter();
   store = new SpanStore();
   // Mirror prod: one global provider feeds BOTH the OTLP-side exporter and the
   // in-memory #trace store via DikwSpanProcessor.
-  provider = new NodeTracerProvider({
-    spanProcessors: [new SimpleSpanProcessor(exporter), new DikwSpanProcessor(store)],
+  provider = registerTestTracer({
+    spanProcessors: [new SimpleSpanProcessor({ exporter }), new DikwSpanProcessor(store)],
   });
-  // register() installs the global provider + AsyncLocalStorage context manager
-  // + W3C propagator, so context.with and propagation.extract behave as in prod.
-  provider.register();
 });
 
 afterEach(async () => {
