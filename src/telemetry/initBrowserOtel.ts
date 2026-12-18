@@ -1,6 +1,6 @@
 import type { TelemetryConfig } from "../config/telemetry";
 // Type-only (erased at build, no bundle cost) — the runtime SDK is dynamic-imported.
-import type { SpanProcessor } from "@opentelemetry/sdk-trace-web";
+import type { SpanProcessor } from "@opentelemetry/sdk-trace";
 
 // service.name for browser RUM spans — kept distinct from the sidecar's
 // "dikw-web" so frontend and backend signals are separable, while the W3C trace
@@ -56,7 +56,7 @@ export function redactBrowserUrl(raw: string): string {
  * async init resolves — so it would miss them; fixing that would mean loading zone.js
  * (which globally patches Promise/setTimeout/requestAnimationFrame) before React and
  * Pixi mount, an unjustified risk for click-span coverage. The default
- * StackContextManager (registered by register()) is enough for fetch propagation.
+ * StackContextManager is enough for fetch propagation.
  *
  * Best-effort and idempotent: any load/registration failure is swallowed so RUM can
  * neither break the app nor emit console noise (the e2e console gate fails on any
@@ -69,7 +69,9 @@ export async function initBrowserOtel(config: TelemetryConfig | null): Promise<v
   initialized = true;
   try {
     const [
-      { WebTracerProvider, BatchSpanProcessor },
+      { context, propagation, trace },
+      { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator },
+      { TracerProvider, BatchSpanProcessor, StackContextManager },
       { OTLPTraceExporter },
       { resourceFromAttributes },
       { ATTR_SERVICE_NAME },
@@ -77,7 +79,9 @@ export async function initBrowserOtel(config: TelemetryConfig | null): Promise<v
       { DocumentLoadInstrumentation },
       { FetchInstrumentation },
     ] = await Promise.all([
-      import("@opentelemetry/sdk-trace-web"),
+      import("@opentelemetry/api"),
+      import("@opentelemetry/core"),
+      import("@opentelemetry/sdk-trace"),
       import("@opentelemetry/exporter-trace-otlp-http"),
       import("@opentelemetry/resources"),
       import("@opentelemetry/semantic-conventions"),
@@ -105,18 +109,24 @@ export async function initBrowserOtel(config: TelemetryConfig | null): Promise<v
       shutdown: () => Promise.resolve(),
     };
 
-    const provider = new WebTracerProvider({
+    const provider = new TracerProvider({
       resource: resourceFromAttributes({ [ATTR_SERVICE_NAME]: BROWSER_SERVICE_NAME }),
       spanProcessors: [
         redactingProcessor,
-        new BatchSpanProcessor(
-          new OTLPTraceExporter({ url: config.endpoint, headers: config.headers }),
-        ),
+        new BatchSpanProcessor({
+          exporter: new OTLPTraceExporter({ url: config.endpoint, headers: config.headers }),
+        }),
       ],
     });
-    // No contextManager arg → the default StackContextManager, enough for the
-    // synchronous fetch/document-load context (no zone.js).
-    provider.register();
+    const manager = new StackContextManager();
+    manager.enable();
+    context.setGlobalContextManager(manager);
+    propagation.setGlobalPropagator(
+      new CompositePropagator({
+        propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+      }),
+    );
+    trace.setGlobalTracerProvider(provider);
 
     registerInstrumentations({
       instrumentations: [

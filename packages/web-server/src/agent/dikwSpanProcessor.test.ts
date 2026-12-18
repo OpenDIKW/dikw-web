@@ -1,11 +1,11 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { SpanKind } from "@opentelemetry/api";
-import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import type { ReadableSpan } from "@opentelemetry/sdk-trace";
 import { DikwSpanProcessor } from "./dikwSpanProcessor";
 import { SpanStore } from "./spanStore";
 
-// Minimal fake matching the installed @opentelemetry/sdk-trace-base 2.8.x
+// Minimal fake matching the OpenTelemetry SDK
 // ReadableSpan shape: spanContext() returns trace/span ids, parent lives on
 // parentSpanContext?.spanId, times are HrTime ([seconds, nanos]).
 function fakeSpan(

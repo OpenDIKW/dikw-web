@@ -68,8 +68,9 @@ The runtime lives in `packages/web-server/src/agent/` and is wired together by
 
 ADK emits OpenTelemetry spans for every invocation. `initAgentTelemetry`
 (`telemetry.ts`) registers a `DikwSpanProcessor` (`dikwSpanProcessor.ts`)
-via ADK's `maybeSetOtelProviders` — once per process, since the provider is
-process-global and idempotent. The processor projects each finished **INTERNAL** (ADK agent) span
+with the OpenTelemetry Node SDK once per process. ADK 2.x loads its own
+API 1.9 tracer before startup, so the sidecar connects that tracer to the
+same API 1.10 provider used by inbound and outbound HTTP spans. The processor projects each finished **INTERNAL** (ADK agent) span
 into a flat `SpanRow` in an in-memory `SpanStore` (`spanStore.ts`, bounded,
 FIFO-evicted at 5000 rows) — the SERVER (`withServerSpan`) and CLIENT
 (outbound undici) spans are filtered out so the `#trace` waterfall stays

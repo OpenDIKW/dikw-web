@@ -1,10 +1,7 @@
 // dikw-web sidecar metrics (OTel). Records `http.server.request.duration` plus a
-// small `dikw.*` family. Export is entirely ADK's: when OTEL_EXPORTER_OTLP_ENDPOINT
-// (or *_METRICS_ENDPOINT) is set, maybeSetOtelProviders builds a MeterProvider with
-// an OTLP PeriodicExportingMetricReader (see server/agent/telemetry.ts), so these
-// instruments flow out over OTLP. With no endpoint env, no MeterProvider is
-// registered and metrics.getMeter() returns the API no-op — every record() below is
-// a no-op, never throwing. Nothing here touches dikw-core.
+// small `dikw.*` family. initAgentTelemetry registers an OTLP metric reader
+// only when OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+// is set. Without a provider the metrics API returns no-op instruments.
 //
 // Instruments bind LAZILY (first record), never at module load: the global
 // MeterProvider is finalized at sidecar boot inside initAgentTelemetry, and the

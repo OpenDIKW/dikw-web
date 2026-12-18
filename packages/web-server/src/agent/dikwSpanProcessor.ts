@@ -1,6 +1,6 @@
 import type { Context, HrTime } from "@opentelemetry/api";
 import { SpanKind } from "@opentelemetry/api";
-import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import type { ReadableSpan, Span, SpanProcessor } from "@opentelemetry/sdk-trace";
 import { recordLlmTokens } from "../shared/metrics.js";
 import type { SpanStore, SpanRow } from "./spanStore.js";
 
@@ -12,10 +12,6 @@ const OUTPUT_TOKENS_ATTR = "gen_ai.usage.output_tokens";
 /**
  * OTel SpanProcessor that projects finished ADK spans into the in-memory
  * SpanStore as flat SpanRows. Only onEnd matters; the other hooks are no-ops.
- *
- * ReadableSpan shape verified for the installed @opentelemetry/sdk-trace-base
- * 2.8.x: parent span id lives on `parentSpanContext?.spanId` (NOT a flat
- * `parentSpanId` field, which earlier versions used).
  */
 export class DikwSpanProcessor implements SpanProcessor {
   constructor(private readonly store: SpanStore) {}

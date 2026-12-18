@@ -2,10 +2,8 @@
 // records: JSON to stdout (a human text line when stdout is a TTY or
 // DIKW_LOG_FORMAT=text), the active span's trace_id/span_id injected for
 // correlation, and — when a global LoggerProvider is registered — a mirrored OTel
-// LogRecord. ADK's maybeSetOtelProviders builds that LoggerProvider (its own OTLP
-// BatchLogRecordProcessor) when OTEL_EXPORTER_OTLP_ENDPOINT / *_LOGS_ENDPOINT is
-// set, so logs ship to Loki/etc. alongside traces; with no endpoint env there is
-// no provider and the bridge is a no-op (stdout is unchanged from a plain print).
+// LogRecord. initAgentTelemetry enables OTLP log export only when
+// OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT is set.
 //
 // There is no arbitrary-object dump path: callers pass a flat field map, and field
 // NAMES that look secret are redacted regardless of value, so a secret can never
@@ -14,9 +12,8 @@
 // never its message; any other object value is reduced to `[object]`.
 // Nothing here touches dikw-core.
 
-import { trace } from "@opentelemetry/api";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { logs, SeverityNumber } from "@opentelemetry/api-logs";
+import { logs, SeverityNumber, trace } from "@opentelemetry/api";
 import { describeError } from "./errors.js";
 
 export type LogLevel = "info" | "warn" | "error";
